@@ -21,7 +21,7 @@
 
 ## Quick start
 
-[Set up the project](#run-from-source) once, then double-click **启动工作台.cmd** in the project folder. Drag a finished photograph with bright stars and a dark dust lane onto the home screen.
+[Set up the project](#run-from-source) once, then double-click **启动工作台.cmd** in the project folder. Drag the included [NGC 7000 photograph](./datasets/samples/ngc7000/composite.jpg) onto the home screen, or use **••• → 选择样本目录** to open `datasets/samples/ngc7000`.
 
 1. In **素材与重建** (Scene), select **高清云层** (HD Clouds) and click **构建 3D 场景**. To work offline without a catalog, clear **启用 ASTAP、Gaia DR3 与 Hipparcos**.
 2. Continue to **运镜设计** (Camera), choose **椭圆横掠** (Elliptical Sweep) and press `Space`. Watch how the bright stars move relative to the dust lane.
@@ -63,13 +63,13 @@ py -3.12 -m venv .venv
 .\启动工作台.cmd
 ```
 
-- **Images** — Supply your own JPG, PNG or TIFF. Drag it into the workbench or follow the [sample folder layout](./datasets/samples/README.md).
+- **Sample images** — The repository includes three full-resolution JPEGs for development and testing. Try [IC 434, LDN 1235 and NGC 7000](./datasets/samples/README.md) or drag in your own JPG, PNG or TIFF.
 - **Catalogs** — For plate solving, provide `tools/astap/astap_cli.exe` and `tools/astap/D80/`. The first Gaia / Hipparcos query for a sky region needs network access. Later queries can reuse cached data.
 - **Presets** — Back up any existing `~/.deepskycraft/user_presets.json` before moving presets from another computer.
 
 ## Command line
 
-Replace the example paths with your own photo or sample folder. Remove `--no-gaia` to use configured catalogs. Choose a separate output folder for each export.
+These commands use the included NGC 7000 image. Replace `ngc7000` with `ic434` or `ldn1235` to try the other samples. Remove `--no-gaia` to use configured catalogs. Choose a separate output folder for each export.
 
 ```powershell
 # 10 seconds of 16:9 video at 4K and 30 fps, plus a 1080p copy
