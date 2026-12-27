@@ -20,11 +20,12 @@ from ._env import setting
 from .astro_catalog import (
     ESTIMATED_DEPTH_CONFIDENCE,
     ESTIMATED_DEPTH_SOURCE,
-    GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaSource, bailer_jones_distance_pc,
+    GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaSource, bailer_jones_distances_pc,
     assign_star_depths,
     match_stars_to_gaia,
 )
 from .contracts import SceneImageSet, StarField, default_camera_z
+from .stellar_registration import registered_peaks
 
 if TYPE_CHECKING:
     from astropy.wcs import WCS
@@ -680,9 +681,11 @@ def _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, corridor
         order = order[:min(len(order), max(500, np.count_nonzero(magnitude <= 12.5)))]
         selected = [selected[i] for i in order]
         xy = xy[order]
-    pc = np.array([bailer_jones_distance_pc(s.parallax_mas, s.parallax_error_mas)
-                   if s.parallax_mas is not None and s.parallax_error_mas and s.parallax_error_mas > 0
-                   else 12000.0 for s in selected])
+    parallax = np.array([s.parallax_mas for s in selected], dtype=float)
+    error = np.array([s.parallax_error_mas for s in selected], dtype=float)
+    usable = np.isfinite(parallax) & np.isfinite(error) & (error > 0)
+    pc = np.full(len(selected), 12000.)
+    pc[usable] = bailer_jones_distances_pc(parallax[usable], error[usable])
     # A ray through its nominal-plane photo coordinate sets both the azimuth
     # and angular separation. Intersect far rays with the outer scene sphere.
     radius = 6 + 12 * np.clip(np.log(pc / 350) / np.log(12000 / 350), 0, 1)
@@ -978,7 +981,8 @@ def _unblended_centers(
 
 
 def _build_star_field(
-    stars_rgb: np.ndarray, peak_xy: np.ndarray, sigma_px: np.ndarray, config: StarSeparationConfig
+    stars_rgb: np.ndarray, peak_xy: np.ndarray, sigma_px: np.ndarray, config: StarSeparationConfig,
+    *, composite: np.ndarray | None = None, source_path: str | Path | None = None,
 ) -> tuple[StarField, np.ndarray]:
     # Correct a pixel-center peak sample for the fitted fractional displacement.
     centers = np.rint(peak_xy).astype(np.intp)
@@ -994,8 +998,15 @@ def _build_star_field(
 
     camera_z = default_camera_z(config.fov_y_deg)
     if config.gaia_wcs is not None and (config.gaia_sources is not None or config.hipparcos_sources is not None):
+        match_xy = peak_xy
+        if composite is not None:
+            match_xy = registered_peaks(
+                composite, peak_xy, config.gaia_wcs,
+                () if config.gaia_sources is None else config.gaia_sources, magnitude,
+                hipparcos_sources=config.hipparcos_sources, source_path=source_path,
+            )
         matches = match_stars_to_gaia(
-            peak_xy, magnitude, config.gaia_wcs,
+            match_xy, magnitude, config.gaia_wcs,
             () if config.gaia_sources is None else config.gaia_sources, camera_z=camera_z,
             seed=config.seed, nebula_distance_pc=config.nebula_distance_pc,
             hipparcos_sources=config.hipparcos_sources, min_parallax_snr=config.min_parallax_snr,
@@ -1082,5 +1093,9 @@ def separate_stars_and_nebula(
         keep = _unblended_centers(composite, stars_rgb, peak_xy, sigma_px)
         peak_xy, sigma_px = peak_xy[keep], sigma_px[keep]
 
-    stars, peak_xy = _build_star_field(stars_rgb, peak_xy, sigma_px, config)
+    single_photo = image_set.starless is None and image_set.stars is None
+    stars, peak_xy = _build_star_field(
+        stars_rgb, peak_xy, sigma_px, config, composite=composite,
+        source_path=image_set.source_path if config.deeper_starfield and single_photo else None,
+    )
     return SeparatedScene(starless=starless, stars_rgb=stars_rgb, stars=stars, peak_xy=peak_xy)

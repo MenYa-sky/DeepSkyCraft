@@ -39,6 +39,8 @@ def _published(relative: Path) -> bool:
     parts = relative.parts
     if parts[0] in {"hd_cloud", "hd-cloud", "poc13"} and len(parts) > 2:
         parts = parts[1:]
+    if len(parts) == 3 and parts[0] == "gaia" and parts[1] in {"esa-wide-v1", "esa-supplement-v1"}:
+        return re.fullmatch(r"[a-f0-9]{64}\.vot", parts[2]) is not None
     if len(parts) != 2:
         return False
     group, name = parts

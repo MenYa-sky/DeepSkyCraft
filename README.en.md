@@ -45,6 +45,8 @@
 
 **Web and video.** Web export requires HD Clouds and a compatible camera such as Elliptical Sweep. Custom viewpoint tracks and the four cloud paths (云间漫游, 云体穿行, 穿云追光 and 沉浸穿云) support desktop preview and video. Disable custom tracks and switch to a compatible camera before exporting for the web.
 
+**Wide fields.** With catalogs enabled, the solver can use tiled or wide-field queries, refine stellar centers and remove duplicate matches. Cached results remain available offline. After setup, run `python scripts/benchmark_catalog.py` to compare single-star and batch distance estimates offline.
+
 ## Screenshot
 
 <img src="./docs/images/studio-home.png" width="100%" alt="DeepSkyCraft home screen with actions to start from a photo or open a project" />

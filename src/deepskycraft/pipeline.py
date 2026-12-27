@@ -23,7 +23,8 @@ from ._env import setting
 from .camera_track import MAX_KEYS, ViewKey, compile_track, duration as track_duration, preview_indices
 from .astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache,
-    _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_hipparcos_cone, query_widefield_catalog_stars, resolve_target_hint, solve_image_wcs,
+    _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_gaia_footprint, query_hipparcos_cone,
+    photo_target_hint, query_widefield_catalog_stars, resolve_target_hint, solve_image_wcs, use_wide_gaia,
 )
 from .camera_paths import (
     CAMERA_TEMPLATES,
@@ -393,7 +394,7 @@ def _volume_star_config(
         if hint:
             center = resolve_target_hint(hint)
         else:
-            center = resolve_target_hint(path.stem) or resolve_target_hint(path.parent.name)
+            center = photo_target_hint(path.stem) or resolve_target_hint(path.parent.name)
         solution = solve_image_wcs(
             path, cache_dir=task_cache / "astap", cancel_event=cancel_event, hint_is_manual=bool(hint and center),
             **({"ra_hint_deg": center[0], "dec_hint_deg": center[1]} if center else {}),
@@ -406,7 +407,9 @@ def _volume_star_config(
         solver = solution.solver
         wcs = _scale_wcs(solution.wcs, solution.wcs.pixel_shape, (image_set.width, image_set.height))
         cone = GaiaCone(solution.ra_center_deg, solution.dec_center_deg, solution.fov_radius_deg * 1.05)
-        _build_stage(1, "gaia", on_progress, cancel_event)
+        wide = use_wide_gaia(solution)
+        stage = "gaia_wide" if wide else "gaia"
+        _build_stage(1, stage, on_progress, cancel_event)
         cache = GaiaCatalogCache(_ROOT / ".cache" / "gaia")
         sources = cache.load(cone)
         if sources is None:
@@ -422,6 +425,17 @@ def _volume_star_config(
         detail = (str(exc).splitlines() or [type(exc).__name__])[0][:160]
         _LOG.warning("Astrometry unavailable (%s). Using estimated star depths.", detail)
         return config, solver
+    # Legacy cone results may only cover part of a wide frame. Keep them as
+    # an offline fallback, without letting them shadow the full-field cache.
+    if sources is None or wide:
+        try:
+            footprint = query_gaia_footprint(solution, cache=cache, cancel_event=cancel_event)
+            if footprint is not None:
+                sources = footprint
+        except CancelledError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            _LOG.warning("Gaia footprint unavailable (%s), falling back to cone search", type(exc).__name__)
     if sources is None:
         try:
             sources = query_gaia_dr3_cone(cone, cache=cache, cancel_event=cancel_event)
