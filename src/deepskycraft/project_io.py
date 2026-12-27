@@ -170,9 +170,11 @@ def _atomic_write(path: Path, data: bytes) -> Path:
 
 
 def load_project(path: str | Path) -> ProjectState:
-    from .pipeline import CameraExportConfig, VolumeSceneConfig
+    return project_from_payload(_read_payload(Path(path).expanduser()))
 
-    data = _read_payload(Path(path).expanduser())
+
+def project_from_payload(data: dict) -> ProjectState:
+    from .pipeline import CameraExportConfig, VolumeSceneConfig
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != _SCHEMA_VERSION:
         raise ValueError("Unsupported DeepSkyCraft project version")
     try:

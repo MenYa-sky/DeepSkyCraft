@@ -53,6 +53,8 @@
 
 **Preview motion.** Choose a 24 or 30 fps preview target. Inspect faint stars and cloud detail in HD Cloud mode. Video export uses software H.264 by default, with optional NVIDIA NVENC on supported systems.
 
+**Edit a sequence.** In the export panel, open **多镜头编排与转场**. Add the current shot, projects or videos, preview transitions, save the edit as a `.dscut` file and export a single MP4. After setup, run `python scripts/demo_sequence.py outputs/sample-tour` to render a ten-second offline demo from the three included photographs. Use a new output directory.
+
 ## Screenshot
 
 <img src="./docs/images/studio-home.png" width="100%" alt="DeepSkyCraft home screen with actions to start from a photo or open a project" />

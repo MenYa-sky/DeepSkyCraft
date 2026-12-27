@@ -27,6 +27,7 @@ from .._env import setting
 from ..star_separation import find_starnet_cli, local_starnet_enabled
 from .track_editor import TrackEditor
 from .timing import TimingDialog
+from .sequence_editor import SequenceEditor
 from ..camera_track import ViewKey, key_frames, duration as track_duration, preview_indices
 from ..motion import NEW_CAMERAS, PACED_CAMERAS
 from .studio_window import CanvasLegend, StudioWindow, TaskProgress, TitleBar
@@ -728,6 +729,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._scene_defaults = VolumeSceneConfig(Path(), discover_sample_layers=False)
         self._durations = _DURATIONS
         self._speed_curve = ()
+        self.sequence_shots = []
+        self.saved_sequence = ()
         self._fps = _FPS
         self._job: _Job | None = None
         self._receive_result: Callable[[object], None] | None = None
@@ -2350,6 +2353,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
         tools.addWidget(self.check_frame)
         tools.addWidget(self.export_preview_button)
         checks.addLayout(tools)
+        self.sequence_button = QPushButton("多镜头编排与转场")
+        self.sequence_button.clicked.connect(self._open_sequence)
+        checks.addWidget(self.sequence_button)
         self.web_export_button = QPushButton("导出网页 3D 互动包")
         self.web_export_button.setObjectName("primary")
         self.web_export_button.setIcon(theme.icon("web", theme.INK))
@@ -2859,6 +2865,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         for group in (self.input_group, self.build_group, self.export_settings):
             group.setEnabled(idle)
         self.camera_group.setEnabled(idle and not exploring)
+        self.sequence_button.setEnabled(idle and not exploring)
         self.grade_group.setEnabled((idle or self._live_cancel is not None) and not exploring)
         cfg = self._scene_config()
         ready = self.scene is not None and self._built_cfg == cfg
@@ -4391,6 +4398,14 @@ class DeepSkyCraftWorkbench(StudioWindow):
             cancel = Event()
             self._start_job(partial(export_scene_video, self.scene, camera, cancel_event=cancel),
                             self._export_ready, label, cancel_event=cancel, finish_cleanup=True)
+
+    def _open_sequence(self):
+        self._stop_live_preview()
+        self._cancel_detail_preview()
+        self._still_session.release()
+        dialog = SequenceEditor(self, _Job)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _choose_batch_projects(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "添加批量工程", str(self._project_path or _ROOT), _PROJECT_FILTER)
