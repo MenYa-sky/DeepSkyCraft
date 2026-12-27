@@ -465,7 +465,8 @@ fn shade_sprite(star: SpriteVertex) -> @location(0) vec4<f32> {
     if (scene.floating_mode == 0.0 && scene.volume_steps == 0.0 && star.world.z >= scene.eye.z) {
         discard;
     }
-    let blend = select(0.0, smoothstep(1.02, 1.85, scene.zoom_factor), any(star.tint > vec3<f32>(0.0)));
+    let tinted = any(star.tint > vec3<f32>(0.0));
+    let blend = select(0.0, smoothstep(1.02, 1.85, scene.zoom_factor), tinted && scene.drift_samples > 0.0);
     if (star.sweep.z > 0.0 || blend > 0.0) {
         // Average incident flux over the whole exposure, including time
         // outside the tile. Evaluate the gas column once at mid-exposure.
@@ -493,8 +494,25 @@ fn shade_sprite(star: SpriteVertex) -> @location(0) vec4<f32> {
     }
     let pixels = textureSampleLevel(sprite_atlas, smooth_sampler, star.atlas_uv, 0.0).rgb;
     let uv = home_uv(star.world);
-    return stellar_light(pixels, star.source_uv, star.source_z,
+    let light = stellar_light(pixels, star.source_uv, star.source_z,
                               star.fade * stellar_transmission(star.world, uv), star.photo > 0.0, star.world);
+    if (tinted && scene.drift_samples == 0.0 && scene.floating_mode == 0.0) {
+        // Preserve the exact source residual at home. As the star leaves
+        // its background, preserve luminance and use the observed core hue.
+        let depth = textureSampleLevel(geometry, smooth_sampler, star.source_uv, 0.0).x;
+        let travel = (ray_uv(star.world, depth) - star.source_uv) * vec2<f32>(textureDimensions(geometry));
+        let color = star.tint * (dot(light.rgb, LUMA) / max(0.001, dot(star.tint, LUMA)));
+        // A lone diffraction streak can brighten far from its core when
+        // it crosses a blue cloud. Do not transport it as a free line.
+        let offset = star.atlas_uv - 0.5 * (star.rect.xy + star.rect.zw);
+        let radius = length(offset * vec2<f32>(textureDimensions(sprite_atlas)));
+        let opposite = star.rect.xy + star.rect.zw - star.atlas_uv;
+        let pair = textureSampleLevel(sprite_atlas, smooth_sampler, opposite, 0.0).rgb;
+        let support = smoothstep(0.05, 0.40, dot(pair, LUMA) / max(0.001, dot(pixels, LUMA)));
+        let fade = smoothstep(24.0, 84.0, radius) * (1.0 - support);
+        return vec4<f32>(mix(light.rgb, color * (1.0 - fade), smoothstep(1.0, 12.0, length(travel))), 0.0);
+    }
+    return light;
 }
 
 struct Fullscreen {
@@ -885,6 +903,10 @@ class WgpuHdCloudRenderer:
                     tint = fit_star_profiles(
                         atlas, sprites, stars.radii[ids], cloud.drift, default_camera_z(cloud.fov_y_deg),
                     )
+                elif cloud.drift is None and sprites.moving_tint is not None:
+                    tint = sprites.moving_tint
+                    if tint.shape != (sprite_count, 3) or not np.isfinite(tint).all():
+                        raise ValueError("Moving stellar tints must match sprite indices")
                 sprite_data = np.column_stack((sprites.positions, sprites.half_sizes, sprites.uv_rects,
                                                ids, known, peak, tint))
                 sprite_buffer = buffer(sprite_data.astype(np.float32, copy=False), wgpu.BufferUsage.VERTEX)

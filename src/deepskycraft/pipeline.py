@@ -46,7 +46,10 @@ from .camera_paths import (
     validate_focus_bows,
 )
 from .contracts import CameraPath, CameraPose, SceneImageSet, StarField, default_camera_z, look_at, perspective
-from .cloud_drift import build_drift_field, drift_composition, drift_stars, recover_cloud_detail, reflection_members
+from .stellar_spikes import transfer_spikes
+from .cloud_drift import (
+    build_drift_field, drift_composition, drift_stars, emission_members, recover_cloud_detail, reflection_members,
+)
 from .local_volume import reconstruct_volume
 from .cloud_detail import PhotoSource, build_detail
 from .cloud_lighting import illuminate_volume
@@ -530,14 +533,27 @@ def _anchor_reflection_stars(
 def _lift_star_layers(layers: SeparatedScene, photo: np.ndarray) -> SeparatedScene:
     """Transfer the measured PSFs onto the finer grid, keeping native cloud detail outside them."""
     h, w = photo.shape[:2]
-    signal = layers.stars_rgb.max(axis=2)
-    footprint = cv2.dilate(signal, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    mask = np.clip(cv2.resize(footprint, (w, h), interpolation=cv2.INTER_LINEAR) / .035, 0, 1)
     # Interpolate the measured sky through each PSF without cubic ringing.
     sky = cv2.GaussianBlur(layers.starless, (0, 0), 1)
     sky = cv2.resize(sky, (w, h), interpolation=cv2.INTER_LINEAR)
-    stellar = np.maximum(photo - sky, 0) * mask[..., None]
-    scale_x, scale_y = w / signal.shape[1], h / signal.shape[0]
+    stellar = np.subtract(photo, sky, out=sky)
+    np.maximum(stellar, 0., out=stellar)
+    if layers.track_halos:
+        # Expanding every PSF into the surrounding sky lifts native cloud
+        # texture onto moving stars. Use the measured wings as the support.
+        measured = cv2.resize(layers.stars_rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+        mask = np.minimum(measured.max(axis=2) / .035, 1.)
+        # Preserve even faint wings. Only the extra native detail is gated.
+        stellar -= measured
+        stellar *= mask[..., None]
+        stellar += measured
+        np.minimum(stellar, photo, out=stellar)
+    else:
+        signal = layers.stars_rgb.max(axis=2)
+        footprint = cv2.dilate(signal, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        mask = np.clip(cv2.resize(footprint, (w, h), interpolation=cv2.INTER_LINEAR) / .035, 0, 1)
+        stellar *= mask[..., None]
+    scale_x, scale_y = w / layers.stars_rgb.shape[1], h / layers.stars_rgb.shape[0]
     xy = (layers.peak_xy + 0.5) * np.array((scale_x, scale_y)) - 0.5
     positions = layers.stars.positions.copy()
     positions[:, 0] *= scale_x / scale_y
@@ -584,12 +600,16 @@ def _reconstruct_hd_cloud(
     tile_size = 2 * round(32 * max(1.0, scale)) + 1
     # More resolved PSFs need wide cutouts rather than 17px compact cores.
     wide_cutouts = 1536 if scale > 1 else 384
-    sprites = extract_star_sprite_atlas(layers.stars_rgb, layers.peak_xy, stars, tile_size=tile_size,
-                                        max_sprites=wide_cutouts, fov_y_deg=config.fov_y_deg, compact_tiles=True)
+    sprites = extract_star_sprite_atlas(
+        layers.stars_rgb, layers.peak_xy, stars, tile_size=tile_size, max_sprites=wide_cutouts,
+        fov_y_deg=config.fov_y_deg, compact_tiles=True, track_halos=layers.track_halos,
+    )
     starless = layers.starless
     stars_image = layers.stars_rgb
     if image_set.starless is None and image_set.stars is None:
         starless = np.minimum(starless + sprites.uncaptured_halo, image_set.composite)
+        if layers.track_halos:
+            starless, sprites = transfer_spikes(starless, image_set.composite, layers.peak_xy, sprites)
         stars_image = image_set.composite - starless
     sprites = replace(sprites, uncaptured_halo=None)
     check_cancelled(cancel_event)
@@ -1022,6 +1042,9 @@ def _scene_for_camera(
                     stars, sprites = fitted.stars, fitted.sprites
                     if fitted.resolved_target_type == "reflection":
                         stars, sprites = reflection_members(stars, sprites, fitted.volume, structure.reference)
+                    elif (fitted.resolved_target_type == "emission" and sprites is not None
+                          and sprites.track_halos and stars.count):
+                        stars, sprites = emission_members(stars, sprites, fitted.volume, structure.reference)
                     illuminated = illuminate_volume(
                         structure, stars, fitted.aspect, default_camera_z(fitted.volume.fov_y_deg),
                         fitted.resolved_target_type, cancel_event=cancel_event,

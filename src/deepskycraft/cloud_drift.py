@@ -154,6 +154,25 @@ def drift_stars(
     return _move_on_rays(stars, sprites, z, home)
 
 
+def emission_members(stars, sprites, cloud, reference):
+    """Keep estimated stars embedded in a very bright core on its final emitting surface."""
+    home = default_camera_z(cloud.fov_y_deg)
+    old = stars.positions[:, 2]
+    factor = np.maximum(.01, 1 - old / home)
+    uv = stars.positions[:, :2] / factor[:, None]
+    h, w = reference.shape[:2]
+    x = np.clip((uv[:, 0] / cloud.aspect + 1) * .5 * w, 0, w-1).astype(int)
+    y = np.clip((1 - uv[:, 1]) * .5 * h, 0, h-1).astype(int)
+    samples = reference[y, x].astype(np.float32)
+    sky = -np.expm1(-samples[:, :3])
+    sigma = stars.radii * len(cloud.main_depth) / (8 * factor)
+    # The earlier drift surface precedes the multiscale volume fit. At
+    # close range even a small difference separates stars from their glow.
+    weight = _smoothstep((sky.mean(axis=1) - .65) / .14) * _smoothstep((sigma - .8) / 1.2)
+    weight[stars.source_codes != 0] = 0.
+    return _move_on_rays(stars, sprites, old + weight * (samples[:, 3] - old), home)
+
+
 def reflection_members(stars, sprites, cloud, reference):
     """Place likely illuminators immediately behind the fitted scattering face."""
     home = default_camera_z(cloud.fov_y_deg)
@@ -235,7 +254,8 @@ def _join_stellar_wings(
 
 def _recover_reflection_glow(
     rgb: np.ndarray, stellar: np.ndarray, sky: np.ndarray, atlas: np.ndarray,
-    tiles: np.ndarray, centers: np.ndarray, sigma: np.ndarray, cancel_event: Event | None,
+    tiles: np.ndarray, centers: np.ndarray, sigma: np.ndarray, cancel_event: Event | None, *,
+    track_halos: bool = False,
 ) -> np.ndarray:
     """Return broad reflection light shared among overlapping PSFs to the gas."""
     h, w = sky.shape
@@ -280,6 +300,27 @@ def _recover_reflection_glow(
             transfer *= 1. - .40 * retained[..., None]
         restored[area] += transfer
         patch -= transfer
+        if track_halos and sigma[k] >= 3.0 and rgb[cy, cx, 2] - rgb[cy, cx, 0] > .10:
+            # Blue filaments can cross the stellar wings and survive the
+            # opening. Bound those wings by the light supported on the
+            # rest of the same annulus. Keep the measured core untouched.
+            angle = np.arange(48, dtype=np.float32) * (math.pi / 24)
+            radii = np.arange(r + 1, dtype=np.float32)[:, None]
+            rings = cv2.remap(patch, np.float32(cx-x) + radii*np.cos(angle),
+                              np.float32(cy-y) + radii*np.sin(angle),
+                              cv2.INTER_LINEAR)
+            cap = np.quantile(rings, .24, axis=1).astype(np.float32)
+            cap = np.minimum.accumulate(cv2.GaussianBlur(cap, (1, 5), .85), axis=0)
+            yy, xx = np.ogrid[y:bottom, x:right]
+            dist = np.hypot(xx-cx, yy-cy)
+            bound = np.stack([np.interp(dist, radii[:, 0], band) for band in cap.T], axis=-1)
+            # Match the extent of the fitted close-up PSF. Otherwise the
+            # filament fades away with the photographic tile during a dive.
+            bound *= _smoothstep((5.2 - dist / sigma[k]) / 2.5)[..., None]
+            mix = _smoothstep((dist / sigma[k] - 1.15) / 1.4)
+            excess = np.maximum(patch - bound, 0.) * mix[..., None]
+            restored[area] += excess
+            patch -= excess
     return np.minimum(restored, 1.)
 
 
@@ -305,7 +346,8 @@ def recover_cloud_detail(
                     np.tile(xy[ids] - centers, (1, 2))).astype(np.int32)
     _join_stellar_wings(atlas, tiles, xy[ids], sigma, gray, sky, stars.source_codes[ids] == 0, cancel_event)
     if reflection:
-        restored = _recover_reflection_glow(rgb, stellar, sky, atlas, tiles, centers, sigma, cancel_event)
+        restored = _recover_reflection_glow(rgb, stellar, sky, atlas, tiles, centers, sigma, cancel_event,
+                                           track_halos=sprites.track_halos)
         return restored, replace(sprites, atlas_rgb=atlas)
     # A true star drops away in most directions. An elongated cloud knot
     # continues along at least one side, even if its color is almost white.
@@ -330,6 +372,11 @@ def recover_cloud_detail(
     # colored. Use the observed peak, not just its background-subtracted RGB.
     saturated = (peaks > 0.95) & (prominence > 0.085) & (confidence > 0.90)
     stellar_core = saturated | ((peaks > 0.68) & (prominence > 0.17) & (stars.colors[ids].min(axis=1) > 0.45))
+    # A clipped star on a bright pedestal may have only a few percent
+    # contrast. Do not return its measured shoulder to the gas as a ghost.
+    if sprites.track_halos:
+        stellar_core |= ((peaks > .97) & (sigma >= 2.) & (sky[centers[:, 1], centers[:, 0]] > .65)
+                         & (prominence > .045))
     confidence[stellar_core] = 1.
     restored = rgb.copy()
     distances = {}

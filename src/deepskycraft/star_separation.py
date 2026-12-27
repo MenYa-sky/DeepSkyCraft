@@ -61,6 +61,7 @@ class SeparatedScene:
     stars_rgb: np.ndarray
     stars: StarField
     peak_xy: np.ndarray  # (N, 2) float32, zero-based (column, row) pixel centers
+    track_halos: bool = False  # Only for a single photo separated by the built-in detector.
 
 
 @dataclass(frozen=True)
@@ -73,11 +74,51 @@ class StarSpriteAtlas:
     uv_rects: np.ndarray
     star_indices: np.ndarray
     uncaptured_halo: np.ndarray | None = None
+    track_halos: bool = False
+    moving_tint: np.ndarray | None = None
+
+
+def _extended_wings(
+    rgb: np.ndarray, centers: np.ndarray, tile_size: int,
+) -> np.ndarray:
+    """Find coherent light extending beyond the normal wide stellar cutout."""
+    angles = np.linspace(0.0, math.tau, 48, endpoint=False)
+    rays = np.column_stack((np.cos(angles), np.sin(angles)))
+    radii = tile_size * np.array([0.75, 1.75])
+    coords = centers[:, None, None, :] + rays[None, None] * radii[None, :, None, None]
+    coords = coords.reshape(len(centers), -1, 2).astype(np.float32)
+    samples = cv2.remap(rgb, coords, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    inner, outer = np.split(samples @ _LUMA_WEIGHTS, 2, axis=1)
+    # A cloud edge or an off-centre neighbour falls away on only a few rays.
+    return np.quantile(inner - outer, 0.25, axis=1) > 0.025
+
+
+def _halo_owners(halo: np.ndarray, centers: np.ndarray, extended: int, radius: int) -> np.ndarray:
+    """Only a resolved diffuse peak can take light from a primary's wings."""
+    owners = np.ones(len(centers), dtype=bool)
+    if not extended:
+        return owners
+    # Measure the saddle on the smooth component alone. A point source has
+    # its own high-frequency core, but should not punch a disc out of a halo.
+    nearby = centers[extended:]
+    distances = np.linalg.norm(nearby[:, None] - centers[:extended], axis=2)
+    for primary in range(extended):
+        ids = np.flatnonzero(distances[:, primary] < radius) + extended
+        if not len(ids):
+            continue
+        start = centers[ids, None]
+        line = start + np.linspace(0, 1, 25)[None, :, None] * (centers[primary] - start)
+        x, y = np.rint(line).astype(np.intp).transpose(2, 0, 1)
+        light = halo[y, x] @ _LUMA_WEIGHTS
+        peak = light[:, 0]
+        owners[ids] &= peak - light.min(axis=1) > np.maximum(0.012, 0.10 * peak)
+    return owners
 
 
 def extract_star_sprite_atlas(
     stars_rgb: np.ndarray, peak_xy: np.ndarray, stars: StarField, *,
     max_sprites: int = 384, tile_size: int = 65, fov_y_deg: float = 45.0, compact_tiles: bool = False,
+    track_halos: bool = False,
 ) -> StarSpriteAtlas:
     """Partition the photographic light and pack the brightest star cutouts."""
     rgb = np.asarray(stars_rgb, dtype=np.float32)
@@ -105,9 +146,20 @@ def extract_star_sprite_atlas(
     # point cannot reconstruct. Keep the faint tail and ambient stars analytic.
     small = ranked[max_sprites:] if compact_tiles else ranked[:0]
     small = small[brightness[small] > 0.045][:24576]
+    # Reserve a bounded number of larger tiles for coherent wings that
+    # would otherwise be returned to the cloud as rings of disconnected light.
+    extended = 0
+    if track_halos and compact_tiles and len(large) and min(height, width) >= 4 * tile_size:
+        candidates = large[:32]
+        broad = (sigma[candidates] >= 3.0) & (brightness[candidates] >= 0.25)
+        selected = candidates[broad & _extended_wings(rgb, xy[candidates], tile_size)][:8]
+        extended = len(selected)
+        if extended:
+            large = np.concatenate((selected, large[~np.isin(large, selected)]))
     indices = np.concatenate((large, small)).astype(np.int32)
-    giant_count = min(32, len(large)) if compact_tiles and len(small) else 0
-    groups = ((2*tile_size+1, giant_count), (tile_size, len(large)-giant_count), (17, len(small)))
+    giant_count = min(32, len(large)) if compact_tiles and len(small) else extended
+    groups = ((8*tile_size+1, extended), (2*tile_size+1, giant_count-extended),
+              (tile_size, len(large)-giant_count), (17, len(small)))
     sizes = np.concatenate([np.full(count, size, dtype=int) for size, count in groups])
     atlas_width = max(tile_size + 2, math.ceil(np.sqrt(np.sum((sizes + 2)**2))))
     slots = []
@@ -145,6 +197,7 @@ def extract_star_sprite_atlas(
     smooth = cv2.GaussianBlur(cv2.morphologyEx(available, cv2.MORPH_OPEN, kernel), (0, 0), 2)
     halo = np.minimum(available, smooth)
     detail = available - halo
+    owns_halo = _halo_owners(halo, xy[large], extended, 4 * tile_size)
     # Normalize only among overlapping cutouts. In particular, a nearby
     # point star cannot claim a bright star's broad wings with its peak flux.
     total = np.zeros((height, width), np.float32)
@@ -162,7 +215,7 @@ def extract_star_sprite_atlas(
         r2 = ((xx + cx - xy[index, 0])**2 + (yy + cy - xy[index, 1])**2) / sigma[index]**2
         weight = (brightness[index] * (np.exp(-0.5*r2) + 0.02/(1+r2/9)**2) * window)[local]
         total[area] += weight
-        if len(footprints) < len(large):
+        if len(footprints) < len(large) and owns_halo[len(footprints)]:
             wide_total[area] += weight
             np.maximum(wide_coverage[area], window[local], out=wide_coverage[area])
         footprints.append((area, local, weight))
@@ -173,7 +226,7 @@ def extract_star_sprite_atlas(
         cx, cy = np.rint(xy[index]).astype(int)
         share = weight / np.maximum(total[area], 1e-20)
         pixels = detail[area] * (share * window[local])[..., None]
-        if slot < len(large):
+        if slot < len(large) and owns_halo[slot]:
             halo_share = weight / np.maximum(wide_total[area], 1e-20)
             pixels += halo[area] * (halo_share * wide_coverage[area])[..., None]
         captured[area] += pixels
@@ -193,7 +246,7 @@ def extract_star_sprite_atlas(
     halo = np.minimum(residual, halo * (1.0 - wide_coverage[..., None]))
     return StarSpriteAtlas(
         atlas, stars.positions[indices], (0.5 * sizes * per_pixel[indices]).astype(np.float32),
-        rects, indices, halo,
+        rects, indices, halo, track_halos,
     )
 
 
@@ -390,6 +443,62 @@ def _peak_offset(before: np.ndarray, peak: np.ndarray, after: np.ndarray) -> np.
     return np.clip(offset, -0.49, 0.49)
 
 
+def _stellar_profile_mask(
+    rgb: np.ndarray, peaks: np.ndarray, widths: np.ndarray, *, growing: bool = False,
+) -> np.ndarray:
+    """Reject resolved cloud texture before it is inpainted and given stellar parallax."""
+    angles = np.arange(16, dtype=np.float32) * (math.pi / 8)
+    rays = np.column_stack((np.cos(angles), np.sin(angles)))
+    keep = np.empty(len(peaks), dtype=bool)
+
+    def scatter(delta):
+        # Tolerate a neighbour on a few rays. Compare RGB, since two sides
+        # of an emission ridge can have the same luminance but different hues.
+        return np.quantile(np.sqrt(np.mean(delta**2, axis=-1)), .65, axis=1)
+
+    # Bound the temporary RGB arrays and stay below remap's 32767-row limit.
+    for start in range(0, len(peaks), 4096):
+        batch = slice(start, start + 4096)
+        xy, sigma = peaks[batch], widths[batch]
+        x, y = np.rint(xy).astype(np.intp).T
+        peak = rgb[y, x]
+        offsets = np.maximum(2., 1.65 * sigma)[:, None, None] * rays
+
+        def sample(scale):
+            coords = (xy[:, None] + scale * offsets).astype(np.float32)
+            return cv2.remap(rgb, coords, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+
+        inner, outer = sample(1), sample(2)
+        # Opposing samples cancel a locally sloping sky. The odd component
+        # of a plane doubles with radius, unlike a curved dust lane.
+        near = .5 * (inner[:, :8] + inner[:, 8:])
+        far = .5 * (outer[:, :8] + outer[:, 8:])
+        slope = .25 * (outer[:, :8] - outer[:, 8:])
+        shoulder, sky = np.median(near, axis=1), np.median(far, axis=1)
+        error = np.maximum.reduce((
+            scatter(near - shoulder[:, None]), scatter(far - sky[:, None]),
+            scatter(.5 * (inner[:, :8] - inner[:, 8:]) - slope),
+        ))
+        contrast = (peak - sky) @ _LUMA_WEIGHTS
+        drop = (peak - shoulder) @ _LUMA_WEIGHTS
+        # Undersampled cores tolerate pixel-phase error. A wide footprint
+        # requires cleaner wings, including when growing an existing repair.
+        compact = sigma < 1.1
+        tolerance = np.where(compact, .135, .065) * contrast + .003
+        regular = (contrast > .009) & (drop > .45 * contrast) & (error < tolerance)
+        # Clipped cores can be flat. Close pairs are asymmetric but still
+        # stand well above the sky around most of the outer circumference.
+        luma = peak @ _LUMA_WEIGHTS
+        clipped = (luma > .91) & (contrast > .075)
+        if growing:
+            # A bright pair can justify a star, never a larger asymmetric hole.
+            keep[batch] = regular | (clipped & (error < tolerance))
+            continue
+        prominence = luma - np.quantile(outer @ _LUMA_WEIGHTS, .75, axis=1)
+        keep[batch] = regular | (clipped & (error < .18 * contrast + .004)) | ((luma > .80) & (prominence > .32))
+    return keep
+
+
 def _repair_widths(rgb: np.ndarray, peaks: np.ndarray, widths: np.ndarray) -> np.ndarray:
     """Include the shoulders of clipped, aberrated and blended bright PSFs."""
     luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -502,6 +611,57 @@ def _saturated_cores(composite: np.ndarray, peaks: np.ndarray, widths: np.ndarra
     return peaks, widths
 
 
+def _split_clipped_pairs(
+    photo: np.ndarray, peaks: np.ndarray, widths: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve compact white cores when their outer contours merge with bright gas."""
+    if not len(peaks):
+        return peaks, widths
+    gray = cv2.cvtColor(photo, cv2.COLOR_RGB2GRAY)
+    _, _, boxes, centers = cv2.connectedComponentsWithStats((gray >= .98).astype(np.uint8))
+    left, top, w, h, area = boxes[1:].T
+    span = np.maximum(w, h)
+    good = ((area >= 20) & (span <= 32) & (np.minimum(w, h) >= .72 * span)
+            & (area >= .60 * w * h))
+    xy, span = centers[1:][good], span[good]
+    if len(xy) < 2:
+        return peaks, widths
+    x, y = np.rint(xy).astype(int).T
+    # Reject curved cloud ridges even where a single channel clips.
+    ang = np.arange(32) * math.tau / 32
+    radius = 1.25 * span[:, None]
+    ring = cv2.remap(gray, (xy[:, :1] + radius * np.cos(ang)).astype('f'),
+                     (xy[:, 1:] + radius * np.sin(ang)).astype('f'), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REFLECT_101)
+    bright = ((photo[y, x].min(axis=1) > .97) & (np.median(ring, axis=1) > .65)
+              & (gray[y, x] - np.quantile(ring, .75, axis=1) > .065))
+    xy, span = xy[bright], span[bright]
+    if len(xy) < 2:
+        return peaks, widths
+    distance, star = cKDTree(peaks).query(xy)
+    found = distance < .60 * span
+    # A single bright knot is insufficient. Require a resolved companion
+    # on the same bright pedestal with an independently detected PSF.
+    pairs = cKDTree(xy).query_pairs(2.5 * span.max(), output_type="ndarray")
+    keep = np.zeros(len(xy), bool)
+    for i, j in pairs:
+        if found[i] == found[j] or np.linalg.norm(xy[i]-xy[j]) > 1.9 * max(span[i], span[j]):
+            continue
+        line = np.rint(np.linspace(xy[i], xy[j], 21)).astype(int)
+        saddle = gray[line[:, 1], line[:, 0]].min()
+        if .90 <= saddle < .975:
+            keep[[i, j]] = True
+    if not keep.any():
+        return peaks, widths
+    peaks, widths = peaks.copy(), widths.copy()
+    fitted = (.34 * span).astype(np.float32)
+    adjust = keep & found
+    peaks[star[adjust]] = xy[adjust]
+    widths[star[adjust]] = fitted[adjust]
+    add = keep & ~found
+    return np.vstack((peaks, xy[add].astype(np.float32))), np.concatenate((widths, fitted[add]))
+
+
 def _galaxy_peaks(luma: np.ndarray, peaks: np.ndarray, widths: np.ndarray):
     """Separate compact contrast from a resolved bulge, including satellite nuclei."""
     x, y = np.rint(peaks).astype(np.intp).T
@@ -528,6 +688,7 @@ def _galaxy_peaks(luma: np.ndarray, peaks: np.ndarray, widths: np.ndarray):
 
 def _suppress_bright_star_halos(
     composite: np.ndarray, starless: np.ndarray, peaks: np.ndarray, widths: np.ndarray,
+    repair_widths: np.ndarray,
 ) -> np.ndarray:
     """Subtract coherent radial wings while leaving non-radial nebula detail in place."""
     height, width = starless.shape[:2]
@@ -536,7 +697,9 @@ def _suppress_bright_star_halos(
     bright = ((peak_rgb @ _LUMA_WEIGHTS >= 0.78) & (widths >= 1.15)) | (widths >= 2.6)
     angles = np.linspace(0, math.tau, 96, endpoint=False)
     cosines, sines = np.cos(angles), np.sin(angles)
-    for (x, y), sigma, peak in zip(peaks[bright], widths[bright], peak_rgb[bright], strict=True):
+    # Keep the measured PSF for source selection, but start the radial fit at
+    # the inpainted shoulder. Sampling the flat interior misses clipped wings.
+    for (x, y), sigma, peak in zip(peaks[bright], repair_widths[bright], peak_rgb[bright], strict=True):
         core = max(2.4, 3.7 * float(sigma))
         limit = min(max(28.0, 20.0 * core), 0.25 * min(height, width))
         if limit <= core * 2:
@@ -1043,7 +1206,8 @@ def separate_stars_and_nebula(
             except (OSError, ValueError, cv2.error, subprocess.SubprocessError):
                 pass
 
-    if starless is not None or stars_rgb is not None:
+    builtin = starless is None and stars_rgb is None
+    if not builtin:
         if stars_rgb is None:
             stars_rgb = np.maximum(composite - starless, 0.0)
         if starless is None:
@@ -1056,14 +1220,26 @@ def separate_stars_and_nebula(
         galaxy = cv2.cvtColor(composite, cv2.COLOR_RGB2GRAY) if config.preserve_galaxy_core else None
         if galaxy is not None and len(peak_xy):
             peak_xy, sigma_px, on_bulge = _galaxy_peaks(galaxy, peak_xy, sigma_px)
+        elif galaxy is None:
+            keep = _stellar_profile_mask(composite, peak_xy, sigma_px)
+            peak_xy, sigma_px = peak_xy[keep], sigma_px[keep]
         if len(peak_xy):
             repair = _repair_widths(composite, peak_xy, sigma_px)
             if galaxy is not None:
                 repair[on_bulge] = sigma_px[on_bulge]
+            else:
+                grown = np.flatnonzero(repair > sigma_px)
+                valid = _stellar_profile_mask(composite, peak_xy[grown], repair[grown], growing=True)
+                repair[grown[~valid]] = sigma_px[grown[~valid]]
             starless = _remove_cores(composite, peak_xy, repair)
             extra_xy, extra_width = _remaining_cores(starless)
             if galaxy is not None and len(extra_xy):
                 extra_xy, extra_width, extra_bulge = _galaxy_peaks(galaxy, extra_xy, extra_width)
+            elif galaxy is None:
+                # A valley introduced by inpainting does not establish a
+                # second star. Check the proposed source on the original sky.
+                keep = _stellar_profile_mask(composite, extra_xy, extra_width)
+                extra_xy, extra_width = extra_xy[keep], extra_width[keep]
             if len(extra_xy):
                 starless = _remove_cores(starless, extra_xy, extra_width)
                 # A residual on an existing star needs a larger repair, but
@@ -1071,11 +1247,23 @@ def separate_stars_and_nebula(
                 new = cKDTree(peak_xy).query(extra_xy)[0] > 3
                 peak_xy = np.concatenate((peak_xy, extra_xy[new]))
                 sigma_px = np.concatenate((sigma_px, extra_width[new]))
+                repair = np.concatenate((repair, extra_width[new]))
                 if galaxy is not None:
                     on_bulge = np.concatenate((on_bulge, extra_bulge[new]))
+            if galaxy is None:
+                # Some companions only become detectable after the first
+                # repair. Recheck the original plateaus against both passes.
+                count = len(peak_xy)
+                peak_xy, sigma_px = _split_clipped_pairs(composite, peak_xy, sigma_px)
+                if len(peak_xy) > count:
+                    repair = np.concatenate((repair, sigma_px[count:]))
+                    starless = _remove_cores(starless, peak_xy[count:], sigma_px[count:])
             # Radial falloff across a bulge belongs to the galaxy, not the PSF.
             halo = ~on_bulge if galaxy is not None else slice(None)
-            starless = _suppress_bright_star_halos(composite, starless, peak_xy[halo], sigma_px[halo])
+            fit_widths = sigma_px if galaxy is not None else repair
+            starless = _suppress_bright_star_halos(
+                composite, starless, peak_xy[halo], sigma_px[halo], fit_widths[halo],
+            )
         else:
             starless = composite
         stars_rgb = composite - starless
@@ -1083,4 +1271,5 @@ def separate_stars_and_nebula(
         peak_xy, sigma_px = peak_xy[keep], sigma_px[keep]
 
     stars, peak_xy = _build_star_field(stars_rgb, peak_xy, sigma_px, config)
-    return SeparatedScene(starless=starless, stars_rgb=stars_rgb, stars=stars, peak_xy=peak_xy)
+    return SeparatedScene(starless=starless, stars_rgb=stars_rgb, stars=stars, peak_xy=peak_xy,
+                          track_halos=builtin and not config.preserve_galaxy_core)

@@ -106,6 +106,53 @@ def _stars(xy: np.ndarray, z: np.ndarray, width: int, height: int, sigma: float 
     )
 
 
+def test_broad_wings_move_with_primary_without_punching_holes_at_neighbours() -> None:
+    h, w, tile_size = 320, 400, 33
+    xy = np.array([[200, 160], [253, 160], [35, 35]])
+    stars = _stars(xy, np.zeros(3), w, h)
+    stars.radii[0] *= 8
+    y, x = np.ogrid[:h, :w]
+    light = 0.5 * np.exp(-((x-200)**2 + (y-160)**2) / (2*36**2))
+    light += 0.4 * np.exp(-((x-253)**2 + (y-160)**2) / 2)
+    rgb = np.repeat(light[..., None], 3, axis=2).astype(np.float32)
+    atlas = extract_star_sprite_atlas(rgb, xy, stars, max_sprites=2, tile_size=tile_size,
+                                      compact_tiles=True, track_halos=True)
+    height, width = atlas.atlas_rgb.shape[:2]
+    recovered = atlas.uncaptured_halo.copy()
+    for index, rect in zip(atlas.star_indices, atlas.uv_rects, strict=True):
+        u, v, right, bottom = np.rint(rect * (width, height, width, height)).astype(int)
+        tile = atlas.atlas_rgb[v:bottom, u:right]
+        half = tile.shape[0] // 2
+        cx, cy = xy[index]
+        recovered[cy-half:cy+half+1, cx-half:cx+half+1] += tile
+        if index == 0:
+            assert tile[half, half+53, 0] > 0.14
+        if index == 1:
+            assert 0.38 < tile[half, half, 0] < 0.43
+    assert atlas.uncaptured_halo[160, 230:260].max() < 1e-5
+    np.testing.assert_allclose(recovered[160, 200:261], rgb[160, 200:261], atol=1e-5)
+
+
+def test_resolved_companion_keeps_its_own_diffuse_light() -> None:
+    h, w = 320, 400
+    xy = np.array([[174, 160], [259, 160]])
+    stars = _stars(xy, np.zeros(2), w, h)
+    stars.radii[:] *= [8, 4]
+    stars.intensities[1] = 0.24
+    y, x = np.ogrid[:h, :w]
+    light = 0.6 * np.exp(-((x-174)**2 + (y-160)**2) / (2*27**2))
+    light += 0.24 * np.exp(-((x-259)**2 + (y-160)**2) / (2*12**2))
+    rgb = np.repeat(light[..., None], 3, axis=2).astype(np.float32)
+    atlas = extract_star_sprite_atlas(rgb, xy, stars, tile_size=33, compact_tiles=True, track_halos=True)
+    height, width = atlas.atlas_rgb.shape[:2]
+    slot = np.flatnonzero(atlas.star_indices == 1)[0]
+    u, v, right, bottom = np.rint(atlas.uv_rects[slot] * (width, height, width, height)).astype(int)
+    tile = atlas.atlas_rgb[v:bottom, u:right]
+    half = tile.shape[0] // 2
+    assert tile[half, half, 0] > 0.23
+    assert tile[half, half+7, 0] > 0.18
+
+
 def test_sprite_tiles_partition_overlapping_light_and_fade_to_zero() -> None:
     h, w, tile_size = 64, 96, 33
     xy = np.array([[43, 31], [47, 31]])
