@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from . import theme, workflow
 from .._env import setting
+from ..star_separation import find_starnet_cli
 from .track_editor import TrackEditor
 from ..camera_track import ViewKey, key_frames, duration as track_duration, preview_indices
 from .studio_window import CanvasLegend, StudioWindow, TaskProgress, TitleBar
@@ -48,6 +49,7 @@ from ..preview_session import ExploreSession, PreviewSession
 from ..io_loader import _SUPPORTED_EXTS, load_image_rgb_float32
 from ..nebula_depth import LocalEdit
 from ..pipeline import (
+    catalog_mask,
     CameraExportConfig, PreparedVolumeScene, PreviewSources, Progress, VolumeSceneConfig,
     _DEFAULT_PREVIEW_EDGE, _MAX_VOLUME_WORKING_EDGE, _camera_stars, _check_export_files, _render_preview_with_pose, _rgb8,
     _scene_for_camera, _volume_source_paths, apply_local_edits_to_scene, build_camera_path_for_scene, preview_renderer,
@@ -77,6 +79,9 @@ _SAVE_FILTER = f"DeepSkyCraft 工程 (*{PROJECT_SUFFIX})"
 _BATCH_STATUS = {"completed": "已完成", "failed": "失败", "cancelled": "已取消"}
 _PROGRESS_LABELS = {
     "load": "读取素材", "astap": "ASTAP 离线星野解算…", "gaia": "查询 Gaia / Hipparcos 星表…",
+    "gaia_wide": "查询广角星表，首次联网可能需要 1–3 分钟…",
+    "gaia_fast": "读取本机星表缓存…", "hipparcos": "检查 Hipparcos 亮星…",
+    "gaia_deep": "定向补查 Gaia 暗星，最长等待 90 秒…",
     "separate": "分离恒星与星云…", "reconstruct": "构建高清云层…",
     "detail": "恢复照片细节", "ready": "场景已就绪", "upload": "上传场景到 GPU",
     "plan_reveal": "重建云体并比较遮挡路线…", "lighting": "计算云内光照与散射…",
@@ -110,6 +115,7 @@ class FocusPreviewWidget(QLabel):
     """Aspect-fit photo or frame with focus markers projected from the nominal plane."""
 
     focus_picked = Signal(float, float)
+    star_picked = Signal(float, float)
     focus_b_picked = Signal(float, float)
     marker_dragged = Signal(int, float, float)
     bows_edited = Signal(tuple)
@@ -139,6 +145,8 @@ class FocusPreviewWidget(QLabel):
         self.pick_focus_b = False
         self.show_guides = True
         self.edit_focus = True
+        self.inspect_stars = False
+        self.selected_star_uv = None
         self.zoom = 1
         self.pan = QPointF()
         self._pan_start = None
@@ -232,7 +240,7 @@ class FocusPreviewWidget(QLabel):
         button = event.button()
         left = button == Qt.MouseButton.LeftButton
         right = button == Qt.MouseButton.RightButton
-        if right and self.zoom > 1 and (not self.dual_focus or not self.edit_focus):
+        if right and self.zoom > 1 and (self.inspect_stars or not self.dual_focus or not self.edit_focus):
             self._pan_start = event.position() - self.pan
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
@@ -240,6 +248,12 @@ class FocusPreviewWidget(QLabel):
             if left and rect.contains(event.position()):
                 self._splitting = True
                 self._move_split(event.position())
+            return
+        if self.inspect_stars:
+            if left and rect.contains(event.position()):
+                self.star_picked.emit((event.position().x()-rect.left()) / rect.width(),
+                                      (event.position().y()-rect.top()) / rect.height())
+            event.accept()
             return
         if not self.edit_focus or not (left or (right and self.dual_focus)) or not rect.contains(event.position()):
             super().mousePressEvent(event)
@@ -341,6 +355,9 @@ class FocusPreviewWidget(QLabel):
             if self._splitting:
                 self._move_split(event.position())
             return
+        if self.inspect_stars:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
         if not self.edit_focus:
             self.setCursor(Qt.CursorShape.ArrowCursor)
             return
@@ -434,6 +451,15 @@ class FocusPreviewWidget(QLabel):
                 box = QRectF(visible.right()-112 if i else visible.left()+12, visible.top()+12, 100, 28)
                 painter.fillRect(box, QColor(0, 0, 0, 165))
                 painter.drawText(box, Qt.AlignmentFlag.AlignCenter, name)
+            return
+        if self.inspect_stars:
+            if self.selected_star_uv is not None:
+                u, v = self.selected_star_uv
+                center = QPointF(rect.left()+u*rect.width(), rect.top()+v*rect.height())
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                for color, width in (("#071114", 4), ("#68FFD8", 2)):
+                    painter.setPen(QPen(QColor(color), width))
+                    painter.drawEllipse(center, 10, 10)
             return
         if not self.show_guides:
             return
@@ -1567,7 +1593,26 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.full_button.clicked.connect(self._set_focused)
         tools.addWidget(self.full_button)
         body.addWidget(self.canvas_tools)
+        self.star_inspector = QWidget()
+        inspector = QHBoxLayout(self.star_inspector)
+        inspector.setContentsMargins(0, 0, 0, 0)
+        self.star_filter = _combo([("全部恒星", "all"), ("有星表距离", "catalog"), ("仅估算", "estimated"),
+                                   ("双高可信", "high"), ("仅深度补查", "extra"), ("仅 Gaia", "gaia"),
+                                   ("仅 Hipparcos", "hip")])
+        self.star_filter.setAccessibleName("恒星来源与可信度筛选")
+        self.star_filter.setToolTip("双高可信要求恒星编号和视差测距都评为高")
+        self.star_filter.currentIndexChanged.connect(self._refresh_canvas)
+        inspector.addWidget(self.star_filter)
+        self.catalog_overlay = QCheckBox("叠加原片")
+        self.catalog_overlay.toggled.connect(self._refresh_canvas)
+        inspector.addWidget(self.catalog_overlay)
+        self.star_detail = studio_label("", "data", wrap=True)
+        self.star_detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        inspector.addWidget(self.star_detail, 1)
+        self.star_inspector.hide()
+        body.addWidget(self.star_inspector)
         self.preview = FocusPreviewWidget()
+        self.preview.star_picked.connect(self._inspect_star)
         self.preview.focus_picked.connect(self._pick_focus)
         self.preview.marker_dragged.connect(self._move_focus)
         self.preview.bows_edited.connect(self._set_arc_bows)
@@ -1924,6 +1969,18 @@ class DeepSkyCraftWorkbench(StudioWindow):
         ], selected=1)
         self.use_gaia = QCheckBox("启用 ASTAP、Gaia DR3 与 Hipparcos")
         self.use_gaia.setChecked(True)
+        self.catalog_mode = _combo([("快速 · 只读缓存", "fast"), ("标准 · 常规查询", "standard"),
+                                    ("深度 · 补查暗星", "deep")], 1)
+        self.catalog_mode.setToolTip("快速只读本机星表。标准可联网。深度额外查询最多 3 个区域，失败保留标准结果。")
+        self.use_gaia.toggled.connect(self.catalog_mode.setEnabled)
+        self.catalog_mode.currentIndexChanged.connect(self._build_settings_changed)
+        self.prefer_starnet = QCheckBox("优先使用 StarNet2 去星")
+        self.prefer_starnet.setEnabled(find_starnet_cli() is not None)
+        self.prefer_starnet.setChecked(False)
+        self.prefer_starnet.setToolTip(
+            "单图重建时使用。已导入分离图层时跳过，调用失败时使用内置算法。"
+            if self.prefer_starnet.isEnabled() else "未找到可用的 StarNet2 命令行工具")
+        self.prefer_starnet.toggled.connect(self._build_settings_changed)
         for widget in (self.volume_mode, self.grid_quality, self.depth_samples):
             widget.currentIndexChanged.connect(self._build_settings_changed)
         self.engine.currentIndexChanged.connect(self._engine_changed)
@@ -1969,6 +2026,11 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.star_count = studio_label("构建后统计", "data")
         build.addRow("恒星精灵", self.star_count)
         build.addRow(self.use_gaia)
+        build.addRow("星表查询", self.catalog_mode)
+        self.match_summary = studio_label("", "data", wrap=True)
+        self.match_summary.hide()
+        build.addRow(self.match_summary)
+        build.addRow(self.prefer_starnet)
         more = QPushButton("高级设置")
         more.setObjectName("fold")
         more.setCheckable(True)
@@ -2386,6 +2448,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
             thickness_map_path=self._scene_defaults.thickness_map_path if self.engine.currentData() == "hd_cloud" else None,
             stars_path=self.stars_path, engine=self.engine.currentData(), volume_mode=self.volume_mode.currentData(),
             grid_long_edge=edge, depth_slices=depth, use_gaia=self.use_gaia.isChecked(),
+            catalog_mode=self.catalog_mode.currentData(),
+            prefer_starnet=self.prefer_starnet.isChecked(),
             depth_range=self.depth_range.value() / 100, cloud_thickness=self.cloud_thickness.value() / 100,
             depth_samples=self.depth_samples.currentData(), target_type=self.target_type.currentData(),
             cavity_mode=self.cavity_mode.isChecked(),
@@ -2984,6 +3048,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.depth_range.setValue(round(scene.depth_range * 100))
         self.cloud_thickness.setValue(round(scene.cloud_thickness * 100))
         self.use_gaia.setChecked(scene.use_gaia)
+        _select_data(self.catalog_mode, scene.catalog_mode)
+        self.prefer_starnet.setChecked(scene.prefer_starnet)
 
     def _restore_camera_settings(self, camera: CameraExportConfig) -> None:
         # Preserve an older project's exact path without adding legacy
@@ -3172,6 +3238,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.track.set_keys((), self._fps)
         self._sync_track()
         self._scene_defaults = VolumeSceneConfig(path or Path(), discover_sample_layers=False)
+        with QSignalBlocker(self.prefer_starnet):
+            self.prefer_starnet.setChecked(False)
         with QSignalBlocker(self.cavity_mode):
             self.cavity_mode.setChecked(False)
         self.scene = self._built_cfg = self._manual_focus = None
@@ -3326,6 +3394,27 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.focus_coords.setText(("自动  " if self._manual_focus is None and not self.preview.multi_focus else "") + coords)
         self.focus_coords.setVisible(not self.preview.multi_focus)
         self.star_count.setText(f"{self.scene.sprite_count:,} 颗" if self.scene is not None else "构建后统计")
+        self.match_summary.setVisible(self.scene is not None)
+        if self.scene is not None:
+            scene = self.scene
+            measured = scene.gaia_matched_stars + scene.hipparcos_matched_stars
+            total = scene.stars.count
+            info = (f"星表测距 {measured:,} / {total:,}   {measured/max(total, 1):.1%}\n"
+                    f"Gaia {scene.gaia_matched_stars:,} · Hipparcos {scene.hipparcos_matched_stars:,}"
+                    f" · 估算 {total-measured:,}")
+            ev = scene.evidence
+            if scene.catalog_mode == "deep" and scene.gaia_requested:
+                status = ev.query_status if ev is not None else ""
+                if status in ("cached", "online"):
+                    source = "缓存" if status == "cached" else "在线"
+                    info += f"\n{source}补查 {ev.extra_rows:,} 条 · 新增 {ev.supplemental.sum():,} 颗"
+                elif status == "unavailable":
+                    info += "\n补查失败，已保留常规结果"
+                else:
+                    info += "\n未触发补查"
+            if scene.catalog_mode == "fast" and scene.gaia_requested and not measured:
+                info += "\n本机无可用匹配，可尝试标准查询"
+            self.match_summary.setText(info)
         self.focus_status.setText(f"焦点 {coords}  ·  {mode}  ·  {counts}")
 
         self._update_scene_summary()
@@ -3414,13 +3503,52 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._update_focus_status()
         self.statusBar().showMessage(f"已预览 {t:.0%}")
 
+    def _inspect_star(self, u: float, v: float) -> None:
+        scene = self.scene
+        if not self.preview.inspect_stars or scene is None or scene.star_peak_xy is None:
+            return
+        rect = self.preview.image_rect()
+        size = np.asarray(scene.volume.main_depth.shape[::-1])
+        visible = np.flatnonzero(catalog_mask(scene, self.star_filter.currentData()))
+        uv = (scene.star_peak_xy[visible] + .5) / size
+        delta = (uv - (u, v)) * (rect.width(), rect.height())
+        d2 = np.sum(delta*delta, axis=1)
+        self.preview.selected_star_uv = None
+        if not len(visible) or d2.min() > 10**2:
+            self.star_detail.setText("附近没有符合筛选条件的星点。可放大后再点选。")
+        else:
+            hit = int(np.argmin(d2))
+            i = visible[hit]
+            self.preview.selected_star_uv = tuple(uv[hit])
+            code, ev = scene.stars.source_codes[i], scene.evidence
+            if not code:
+                text = f"星点 {i+1:,} · 估算深度，仅用于渲染，没有星表距离"
+            elif ev is None or ev.identity is None:
+                text = f"星点 {i+1:,} · 当前场景没有星表详情"
+            else:
+                catalog = "Gaia DR3" if code == 1 else "Hipparcos"
+                levels = ("—", "低", "中", "高")
+                extra = " · 补查" if ev.supplemental[i] else ""
+                text = (f"{catalog} {ev.ids[i]}{extra} · 约 {ev.pc[i]*3.26156:,.0f} 光年\n"
+                        f"编号可信度 {levels[ev.identity[i]]} · 角距 {ev.arcsec[i]:.2f}″   "
+                        f"测距质量 {levels[ev.distance[i]]} · 视差信噪比 {ev.snr[i]:.1f}")
+            self.star_detail.setText(text)
+        self.preview.update()
+
     def _refresh_canvas(self) -> None:
         if self._restoring or self._explore_camera is not None:
             return
         self._stop_live_preview(restore_canvas=False)
         scene = self.scene
         view = self.view_selector.currentData()
-        legends = {"star_distance": "暖橙 近 · 白 中 · 冷蓝 远　○ Gaia / Hipparcos　● 估算",
+        inspect = view == "star_distance" and scene is not None and scene.engine == "hd_cloud"
+        self.preview.inspect_stars = inspect
+        self.preview.selected_star_uv = None
+        self.star_inspector.setVisible(inspect)
+        if inspect:
+            count = int(catalog_mask(scene, self.star_filter.currentData()).sum())
+            self.star_detail.setText(f"显示 {count:,} 颗 · 点选星点查看距离和可信度" if count else "没有符合筛选条件的恒星")
+        legends = {"star_distance": "场景深度　暖橙 近 · 白 中 · 冷蓝 远　○ 星表　● 估算",
                    "camera_route": "绿点 起点 · 橙环 终点 · 箭头 行进方向 · 十字 焦点"}
         self.view_legend.setText(legends.get(view, ""))
         self.view_legend.setVisible(scene is not None and view in legends)
@@ -3430,7 +3558,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         before = None
         if scene is not None and view not in ("preview", "camera_route") and scene.engine == "hd_cloud":
             self.preview.set_comparison()
-            frame = render_auxiliary_view(scene, view)
+            frame = render_auxiliary_view(scene, view, star_filter=self.star_filter.currentData(),
+                                          overlay=self.catalog_overlay.isChecked())
         else:
             if self._camera_preview is not None:
                 frame, pose = self._camera_preview
@@ -4333,7 +4462,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 remaining = math.ceil(self._seconds_per_unit * (total - done))
         if done != previous or self._previous_progress is None:
             self._previous_progress = done, now
-        self.progress_card.update_phase(message, remaining)
+        self.progress_card.update_phase(message, None if stage.startswith("gaia") or stage == "hipparcos" else remaining)
 
     @Slot(str)
     def _job_error(self, message: str) -> None:

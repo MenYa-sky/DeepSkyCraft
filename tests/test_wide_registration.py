@@ -8,6 +8,7 @@ from PIL import Image
 import pytest
 
 from deepskycraft import astro_catalog as astro
+from deepskycraft.star_separation import _attach_diffraction_rays, _restore_starnet_slopes
 from deepskycraft.stellar_registration import registered_peaks
 from deepskycraft.wide_registration import _bounded, native_centers, wide_registration
 
@@ -92,6 +93,36 @@ def test_native_remeasurement_uses_original_grid_without_moving_sprites(tmp_path
     assert native_centers(path, peaks, (192, 128)) is None
     assert native_centers(path, peaks, (96, 56)) is None
     assert native_centers(tmp_path / "missing.jpg", peaks, (96, 64)) is None
+
+
+def test_removed_color_on_slope_rejoins_sky_and_keeps_nearby_star():
+    y, x = np.mgrid[-24:25, -24:25]
+    photo = np.clip(np.array([.32, .52, .53]) + .022*x[..., None], 0., 1.).astype(np.float32)
+    cloud = np.exp(-(x*x+y*y)/32.)[..., None] * np.array([.004, .08, .09])
+    stellar = np.minimum(cloud, photo).astype(np.float32)
+    photo[24, 30] += .25
+    stellar[24, 30] += .25
+    sky = photo - stellar
+    peaks = np.array([[24., 24.], [30., 24.]])
+    widths = np.array([3.8, .7])
+    kept, sizes = _restore_starnet_slopes(photo, sky, stellar, peaks, widths)
+    np.testing.assert_array_equal(kept, peaks[1:])
+    np.testing.assert_array_equal(sizes, widths[1:])
+    assert stellar[24, 24].max() < .02 and stellar[24, 30].min() >= .24
+    np.testing.assert_allclose(sky+stellar, photo, atol=1e-6)
+
+
+def test_real_broad_peak_on_a_slope_is_untouched():
+    y, x = np.mgrid[-24:25, -24:25]
+    stellar = (np.exp(-(x*x+y*y)/18.)[..., None] * [.01, .095, .1]).astype(np.float32)
+    sky = np.clip(.5 + .017*x[..., None] + np.zeros(3), 0., .85).astype(np.float32)
+    photo = sky + stellar
+    original = sky.copy(), stellar.copy()
+    peaks = np.array([[24., 24.]])
+    kept, _ = _restore_starnet_slopes(photo, sky, stellar, peaks, np.array([3.]))
+    np.testing.assert_array_equal(kept, peaks)
+    np.testing.assert_array_equal(sky, original[0])
+    np.testing.assert_array_equal(stellar, original[1])
 
 
 def test_better_native_candidates_and_guarded_fallback(wide_field):
@@ -223,3 +254,30 @@ def test_exif_hint_and_timeout_preserve_normal_astap_attempt(tmp_path, monkeypat
     assert astro._astap_solve_attempts(command, path, astro.monotonic()+18, None, wide_fov=fov) is None
     assert attempts[0][2] == str(fov)
     assert attempts[1] == [*command, "-z", "0"]
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_ray_transfer_preserves_energy_and_does_not_take_neighbours(sign):
+    y, x = np.mgrid[-128:129, -128:129]
+    ray = np.exp(-.5 * (y / (1 + .065 * abs(x)))**2)
+    knot = ((x - 46)**2 + (y - 39)**2 < 6**2).astype(float)
+    sky = np.repeat((.3 + sign*.09*ray + .25*knot)[..., None], 3, axis=2).astype(np.float32)
+    tile = np.repeat((.3 + sign*.05*ray)[..., None], 3, axis=2).astype(np.float32)
+    photo = sky + tile
+    previous = sky.copy()
+    _attach_diffraction_rays(sky, tile, 0, 0)
+    np.testing.assert_allclose(sky + tile, photo, atol=1e-6)
+    assert np.max(np.abs(sky[128, 145:170] - .3)) < .07
+    assert np.all((tile >= 0) & (tile <= 1) & (sky >= 0) & (sky <= 1))
+    np.testing.assert_array_equal(sky[knot > 0], previous[knot > 0])
+
+
+def test_unconfirmed_or_one_sided_structures_remain_in_cloud():
+    y, x = np.mgrid[-128:129, -128:129]
+    ray = np.exp(-.5 * (y / (1 + .065 * abs(x)))**2)
+    for cloud, core in [(ray, ray*0), (ray*(x > 0), ray)]:
+        sky = np.repeat((.3 + .09*cloud)[..., None], 3, axis=2).astype(np.float32)
+        tile = np.repeat((.3 + .05*core)[..., None], 3, axis=2).astype(np.float32)
+        previous = sky.copy()
+        _attach_diffraction_rays(sky, tile, 0, 0)
+        np.testing.assert_array_equal(sky, previous)

@@ -38,6 +38,24 @@ def load_photo(w, tmp_path):
     return rgb
 
 
+def test_starnet_new_source_and_project_settings(studio, tmp_path):
+    from dataclasses import replace
+
+    # Installing an optional tool must not change the default single-image look.
+    studio.prefer_starnet.setEnabled(True)
+    studio.prefer_starnet.setChecked(True)
+    load_photo(studio, tmp_path)
+    assert not studio._scene_config().prefer_starnet
+    studio.prefer_starnet.setChecked(True)
+    cfg = studio._scene_config()
+    assert cfg.prefer_starnet
+    studio._restore_scene_settings(replace(cfg, prefer_starnet=False))
+    assert not studio.prefer_starnet.isChecked()
+    assert not studio._scene_config().prefer_starnet
+    studio._restore_scene_settings(cfg)
+    assert studio.prefer_starnet.isChecked()
+
+
 def test_opening_and_home(studio, tmp_path):
     w = studio
     assert ICON.is_file() and not w.windowIcon().pixmap(64).isNull()

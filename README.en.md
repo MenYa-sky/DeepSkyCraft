@@ -47,6 +47,8 @@
 
 **Wide fields.** With catalogs enabled, the solver can use tiled or wide-field queries, refine stellar centers and remove duplicate matches. Cached results remain available offline. After setup, run `python scripts/benchmark_catalog.py` to compare single-star and batch distance estimates offline.
 
+**Inspect stars.** Choose cached, standard or deep catalog lookup. Overlay the source photo and select a star to inspect its ID, distance and confidence. See [setup and licensing](./docs/使用指南.md#使用-starnet2-去星) for the optional portable StarNet2 CLI.
+
 ## Screenshot
 
 <img src="./docs/images/studio-home.png" width="100%" alt="DeepSkyCraft home screen with actions to start from a photo or open a project" />
