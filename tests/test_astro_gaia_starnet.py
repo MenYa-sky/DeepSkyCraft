@@ -42,6 +42,31 @@ def _source(wcs: WCS, xy, source_id: int, parallax: float, error: float) -> astr
     return astro.GaiaSource(source_id, sky.ra.deg, sky.dec.deg, parallax, error, 13.0)
 
 
+def test_starnet_broad_halo_moves_with_core_and_conserves_light():
+    y, x = np.mgrid[-256:257, -256:257]
+    radius = np.hypot(x, y)
+    background = .1 + .5 * np.exp(-.5 * (radius / 65)**2)
+    original = np.minimum(1., background + .55 * np.exp(-.5 * (radius / 16)**2))
+    sky, photo = [np.repeat(arr[:, :, None], 3, axis=2).astype(np.float32) for arr in (background, original)]
+    peaks = np.array([[250, 256], [262, 255], [256, 265]], np.float32)
+    widths = np.ones(3, np.float32)
+    xy, widths2, count = separation._recover_starnet_halos(photo, sky, peaks, widths)
+    assert count == 1 and len(xy) == 1
+    np.testing.assert_allclose(xy, [[256, 256]], atol=.1)
+    stars, xy = separation._build_star_field(photo-sky, xy, widths2, separation.StarSeparationConfig())
+    sprites = separation.extract_star_sprite_atlas(photo-sky, xy, stars, compact_tiles=True, halo_count=count)
+    before = sky.copy()
+    atlas = sprites.atlas_rgb.copy()
+    separation.attach_starnet_halos(sky, xy, sprites, count)
+    assert sky.min() >= 0 and before[256, 306, 0] - sky[256, 306, 0] > .2
+    np.testing.assert_allclose(before[61:452, 61:452] - sky[61:452, 61:452],
+                               (sprites.atlas_rgb - atlas)[1:-1, 1:-1], atol=1e-6)
+    # A bright knot left intact by StarNet and a fully removed star both skip repair.
+    for unchanged in (photo, np.zeros_like(sky)):
+        result, _, count = separation._recover_starnet_halos(photo, unchanged, peaks, widths)
+        assert count == 0 and result is peaks
+
+
 def test_find_astap_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project_tool = tmp_path / "tools/astap"
     project_tool.mkdir(parents=True)
@@ -275,6 +300,35 @@ def _composite() -> np.ndarray:
     return np.asarray([0.12, 0.09, 0.18] + star[:, :, None] * [0.65, 0.3, 0.4], dtype=np.float32)
 
 
+def test_portable_starnet_onnx(tmp_path, monkeypatch):
+    import hashlib
+
+    monkeypatch.setattr(separation, "_PROJECT_STARNET", tmp_path)
+    monkeypatch.delenv("DEEPSKYCRAFT_STARNET_CLI", raising=False)
+    exe = tmp_path / "starnet2.exe"
+    exe.touch()
+    (tmp_path / "StarNet2_weights.onnx").touch()
+    terms = tmp_path / "LICENSE.txt"
+    terms.write_bytes(b"revision 1")
+    assert not separation.local_starnet_enabled()
+    (tmp_path / "accepted-license.sha256").write_text(hashlib.sha256(terms.read_bytes()).hexdigest())
+    assert separation.find_starnet_cli() == exe
+
+    def run(command, **kwargs):
+        assert command[0] == str(exe) and command[1::2] == ["--input", "--output"]
+        cv2.imencode(".tif", np.full((64, 64), 1234, np.uint16))[1].tofile(command[4])
+
+    monkeypatch.setattr(separation.subprocess, "run", run)
+    gray = np.ones((64, 64, 3), np.float32)
+    result = separation.run_starnet_cli(gray, exe, cache_dir=tmp_path)
+    assert result.shape == gray.shape
+    np.testing.assert_allclose(result, 1234 / 65535)
+    with pytest.raises(ValueError, match="matching RGB"):
+        separation.run_starnet_cli(_composite(), exe, cache_dir=tmp_path)
+    terms.write_bytes(b"revision 2")
+    assert not separation.local_starnet_enabled()
+
+
 def test_starnet_cli_round_trip_and_separation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     executable = tmp_path / "fake_starnet.py"
     executable.write_text(
@@ -319,6 +373,7 @@ def test_starnet_cli_round_trip_and_separation(tmp_path: Path, monkeypatch: pyte
 
 @pytest.mark.parametrize("available", [False, True])
 def test_starnet_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool) -> None:
+    monkeypatch.setattr(separation, "_PROJECT_STARNET", tmp_path / "uninstalled")
     executable = tmp_path / "starnet++.exe"
     if available:
         executable.touch()

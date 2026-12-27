@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+import hashlib
+import logging
 import math
 from numbers import Integral
 from pathlib import Path
@@ -23,6 +25,7 @@ from .astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaSource, bailer_jones_distances_pc,
     assign_star_depths,
     match_stars_to_gaia,
+    MatchEvidence,
 )
 from .contracts import SceneImageSet, StarField, default_camera_z
 from .stellar_registration import registered_peaks
@@ -49,6 +52,7 @@ class StarSeparationConfig:
     min_parallax_snr: float = 3.0
     deeper_starfield: bool = False
     preserve_galaxy_core: bool = False
+    supplement: Callable | None = None
 
     def __post_init__(self) -> None:
         default_camera_z(self.fov_y_deg)
@@ -62,6 +66,8 @@ class SeparatedScene:
     stars_rgb: np.ndarray
     stars: StarField
     peak_xy: np.ndarray  # (N, 2) float32, zero-based (column, row) pixel centers
+    halo_count: int = 0  # Recovered saturated cores occupy the last rows.
+    evidence: MatchEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,7 @@ class StarSpriteAtlas:
 def extract_star_sprite_atlas(
     stars_rgb: np.ndarray, peak_xy: np.ndarray, stars: StarField, *,
     max_sprites: int = 384, tile_size: int = 65, fov_y_deg: float = 45.0, compact_tiles: bool = False,
+    halo_count: int = 0,
 ) -> StarSpriteAtlas:
     """Partition the photographic light and pack the brightest star cutouts."""
     rgb = np.asarray(stars_rgb, dtype=np.float32)
@@ -89,6 +96,8 @@ def extract_star_sprite_atlas(
         raise ValueError("peak_xy must contain one finite pixel center per star")
     if not isinstance(max_sprites, Integral) or max_sprites < 0:
         raise ValueError("max_sprites must be a nonnegative integer")
+    if not isinstance(halo_count, Integral) or not 0 <= halo_count <= min(8, stars.count):
+        raise ValueError("Invalid number of recovered halos")
     if not isinstance(tile_size, Integral) or tile_size < 3 or tile_size % 2 == 0:
         raise ValueError("tile_size must be an odd integer of at least 3")
     stars.validate()
@@ -101,14 +110,20 @@ def extract_star_sprite_atlas(
     on_image = ((xy >= 0) & (xy <= (width - 1, height - 1))).all(axis=1)
     eligible = np.flatnonzero(on_image & (scale > 0) & (brightness > 0))
     ranked = eligible[np.argsort(-(brightness * sigma**2)[eligible], kind="stable")]
+    if halo_count:
+        # Explicitly reserve a large slot even if the foreground is crowded.
+        reserved = ranked >= stars.count - halo_count
+        ranked = np.concatenate((ranked[reserved], ranked[~reserved]))
     large = ranked[:max_sprites]
     # Compact photographic cores preserve asymmetric PSFs which a Gaussian
     # point cannot reconstruct. Keep the faint tail and ambient stars analytic.
     small = ranked[max_sprites:] if compact_tiles else ranked[:0]
     small = small[brightness[small] > 0.045][:24576]
+    extra = int(np.count_nonzero(large >= stars.count - halo_count))
+    giant_count = max(extra, min(32, len(large)) if compact_tiles and len(small) else 0)
     indices = np.concatenate((large, small)).astype(np.int32)
-    giant_count = min(32, len(large)) if compact_tiles and len(small) else 0
-    groups = ((2*tile_size+1, giant_count), (tile_size, len(large)-giant_count), (17, len(small)))
+    groups = ((6*tile_size+1, extra), (2*tile_size+1, giant_count-extra),
+              (tile_size, len(large)-giant_count), (17, len(small)))
     sizes = np.concatenate([np.full(count, size, dtype=int) for size, count in groups])
     atlas_width = max(tile_size + 2, math.ceil(np.sqrt(np.sum((sizes + 2)**2))))
     slots = []
@@ -160,17 +175,20 @@ def extract_star_sprite_atlas(
         right, bottom = min(width, cx + half + 1), min(height, cy + half + 1)
         area = np.s_[top:bottom, left:right]
         local = np.s_[top-cy+half:bottom-cy+half, left-cx+half:right-cx+half]
+        if len(footprints) < extra:
+            # Outer texels are reserved for smooth light transferred after
+            # partitioning. Do not take neighbouring detail along for the ride.
+            window = window * np.clip((tile_size - np.hypot(xx, yy)) / (.5 * tile_size), 0, 1)
         r2 = ((xx + cx - xy[index, 0])**2 + (yy + cy - xy[index, 1])**2) / sigma[index]**2
         weight = (brightness[index] * (np.exp(-0.5*r2) + 0.02/(1+r2/9)**2) * window)[local]
         total[area] += weight
         if len(footprints) < len(large):
             wide_total[area] += weight
             np.maximum(wide_coverage[area], window[local], out=wide_coverage[area])
-        footprints.append((area, local, weight))
+        footprints.append((area, local, weight, window))
 
-    for slot, (index, (area, local, weight)) in enumerate(zip(indices, footprints, strict=True)):
+    for slot, (index, (area, local, weight, window)) in enumerate(zip(indices, footprints, strict=True)):
         size = sizes[slot]
-        window = windows[size][2]
         cx, cy = np.rint(xy[index]).astype(int)
         share = weight / np.maximum(total[area], 1e-20)
         pixels = detail[area] * (share * window[local])[..., None]
@@ -198,10 +216,26 @@ def extract_star_sprite_atlas(
     )
 
 
+_PROJECT_STARNET = Path(__file__).resolve().parents[2] / "tools" / "starnet"
+
+
+def local_starnet_enabled() -> bool:
+    """Only auto-enable a portable installation for the accepted license revision."""
+    try:
+        accepted = (_PROJECT_STARNET / "accepted-license.sha256").read_text("ascii").strip()
+        terms = (_PROJECT_STARNET / "LICENSE.txt").read_bytes()
+        return (bool(terms) and accepted == hashlib.sha256(terms).hexdigest()
+                and (_PROJECT_STARNET / "starnet2.exe").is_file())
+    except (OSError, UnicodeError):
+        return False
+
+
 def find_starnet_cli(explicit_path: str | Path | None = None) -> Path | None:
     for candidate in (explicit_path, setting("STARNET_CLI")):
         if candidate and Path(candidate).expanduser().is_file():
             return Path(candidate).expanduser().resolve()
+    if local_starnet_enabled():
+        return _PROJECT_STARNET / "starnet2.exe"
     for name in ("starnet++", "starnet2"):
         if found := shutil.which(name):
             return Path(found).resolve()
@@ -233,12 +267,21 @@ def run_starnet_cli(
             raise ValueError("Could not encode StarNet++ input TIFF")
         encoded.tofile(input_tiff)
         # StarNet++ distributions may load their model files relative to cwd.
+        # The ONNX CLI requires named arguments. Legacy builds use positional paths.
+        args = [str(input_tiff), str(output_tiff)]
+        if (executable.parent / "StarNet2_weights.onnx").is_file():
+            args = ["--input", str(input_tiff), "--output", str(output_tiff)]
         subprocess.run(
-            [str(executable), str(input_tiff), str(output_tiff)],
+            [str(executable), *args],
             cwd=executable.parent, timeout=timeout_sec, check=True, capture_output=True,
             stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         output = cv2.imdecode(np.fromfile(output_tiff, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        # StarNet2 collapses identical RGB planes to a single channel.
+        if (output is not None and output.ndim == 2
+                and np.array_equal(rgb16[..., 0], rgb16[..., 1])
+                and np.array_equal(rgb16[..., 0], rgb16[..., 2])):
+            output = np.repeat(output[..., None], 3, axis=2)
         if output is None or output.shape != composite.shape or output.dtype not in (np.uint8, np.uint16):
             raise ValueError("StarNet++ did not produce a matching RGB TIFF")
         return output[:, :, ::-1].astype(np.float32) / np.iinfo(output.dtype).max
@@ -462,12 +505,12 @@ def _remaining_cores(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _saturated_cores(composite: np.ndarray, peaks: np.ndarray, widths: np.ndarray, *,
-                     preserve_galaxy_core=False) -> tuple[np.ndarray, np.ndarray]:
+                     preserve_galaxy_core=False, min_area=9) -> tuple[np.ndarray, np.ndarray]:
     """Recover clipped stellar plateaus that lack a detectable compact maximum."""
     luma = cv2.cvtColor(composite, cv2.COLOR_RGB2GRAY)
     _, _, stats, centers = cv2.connectedComponentsWithStats((luma >= 0.90).astype(np.uint8))
     for (x, y), (left, top, width, height, area) in zip(centers[1:], stats[1:], strict=True):
-        if area < 9 or min(width, height) < 0.60 * max(width, height) or area < 0.55 * width * height:
+        if area < min_area or min(width, height) < 0.60 * max(width, height) or area < 0.55 * width * height:
             continue
         if max(width, height) > min(80, 0.12 * min(luma.shape)):
             continue
@@ -590,6 +633,156 @@ def _suppress_bright_star_halos(
         filled = np.clip(filled, 0.0, composite[y0:y1, x0:x1])
         patch += feather * (filled - patch)
     return starless
+
+
+def _restore_starnet_slopes(composite, starless, stellar, peaks, widths):
+    """Keep a weak broad color residual on a bright slope with no source peak."""
+    if not len(peaks):
+        return peaks, widths
+    x, y = np.rint(peaks).astype(int).T
+    h, w = stellar.shape[:2]
+    light, removed = composite[y, x], stellar[y, x]
+    brightness = light @ _LUMA_WEIGHTS
+    suspect = ((widths >= 2.5) & (brightness > .25) & (light.max(1) < .95)
+               & (removed @ _LUMA_WEIGHTS < .24 * brightness)
+               & (np.ptp(removed, axis=1) > .035) & (removed.min(1) < .22*removed.max(1))
+               & (np.minimum.reduce((x, y, w-1-x, h-1-y)) >= 6))
+    keep = np.ones(len(peaks), bool)
+    for i in np.flatnonzero(suspect):
+        u, v = x[i], y[i]
+        area = composite[v-5:v+6, u-5:u+6] @ _LUMA_WEIGHTS
+        if area.max() < brightness[i]+.05 or area.min() > brightness[i]-.05:
+            continue
+        # A real star on the same ridge still has a local maximum in the photo.
+        maxima = cv2.dilate(area, np.ones((3, 3), np.uint8))
+        if (maxima[3:8, 3:8] == area[3:8, 3:8]).any():
+            continue
+        radius = min(int(np.ceil(5 * widths[i])), u, v, w-1-u, h-1-v)
+        roi = np.s_[v-radius:v+radius+1, u-radius:u+radius+1]
+        patch = stellar[roi]
+        # Only return smooth flux. Compact companions survive the subtraction.
+        smooth = cv2.morphologyEx(patch, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        row, col = np.ogrid[-radius:radius+1, -radius:radius+1]
+        fade = np.clip(2 - 2*np.hypot(row, col)/radius, 0., 1.).astype(np.float32)
+        transfer = np.minimum(patch, smooth) * fade[..., None]
+        starless[roi] += transfer
+        patch -= transfer
+        keep[i] = False
+    return peaks[keep], widths[keep]
+
+
+def _recover_starnet_halos(composite, starless, peaks, widths):
+    """Reunite a clipped star's split rim peaks and radial wings on one sprite."""
+    cores, sigma = _saturated_cores(composite, np.empty((0, 2), np.float32),
+                                    np.empty(0, np.float32), min_area=500)
+    if not 1 <= len(cores) <= 8:
+        return peaks, widths, 0
+    x, y = np.rint(cores).astype(int).T
+    # Require StarNet itself to have removed a substantial core. A resolved
+    # cloud knot can also be round and saturated, but has little stellar flux.
+    stellar = (composite[y, x] - starless[y, x]) @ _LUMA_WEIGHTS
+    h, w = starless.shape[:2]
+    margin = np.minimum.reduce((x, y, w-1-x, h-1-y))
+    ok = (stellar > .20) & (sigma >= 8) & (starless[y, x] @ _LUMA_WEIGHTS > .4) & (margin >= 200)
+    if len(cores) > 1:
+        ok &= cKDTree(cores).query(cores, k=2)[0][:, 1] > 12 * sigma
+    if not ok.any():
+        return peaks, widths, 0
+    cores, sigma = cores[ok], sigma[ok]
+    keep = np.ones(len(peaks), dtype=bool)
+    for center, width in zip(cores, sigma, strict=True):
+        keep &= np.linalg.norm(peaks - center, axis=1) > 2 * width
+    return np.vstack((peaks[keep], cores)), np.concatenate((widths[keep], sigma)), len(cores)
+
+
+def _attach_diffraction_rays(patch: np.ndarray, tile: np.ndarray, dx: float, dy: float) -> None:
+    """Move paired angular structure, including deficits within the recovered halo."""
+    from scipy.ndimage import gaussian_filter1d, maximum_filter1d, median_filter
+
+    half = len(patch) // 2
+    # Use polar coordinates to distinguish persistent rays from isolated knots.
+    angles = np.deg2rad(np.arange(360))
+    radii = np.linspace(0, .60 * half, 80)[:, None]
+    cols = (half + dx + radii * np.cos(angles)).astype(np.float32)
+    rows = (half + dy + radii * np.sin(angles)).astype(np.float32)
+
+    def angular_residual(image):
+        polar = cv2.remap(image, cols, rows, cv2.INTER_LINEAR)
+        return polar - gaussian_filter1d(polar, 16, axis=1, mode="wrap")
+
+    residual = angular_residual(patch)
+    low, high = np.quantile(residual[12:45] @ _LUMA_WEIGHTS, [.25, .75], axis=0)
+    # Require a consistent sign across most radii and both sides of the star,
+    # with corroborating detail already present in the stellar cutout.
+    score = np.maximum(low, 0) + np.minimum(high, 0)
+    opposite = np.roll(score, 180)
+    strength = np.minimum(np.abs(score), np.abs(opposite))
+    strength[score * opposite <= 0] = 0
+    if strength.max() <= .013:
+        return
+    inner = np.median(angular_residual(tile)[10:30] @ _LUMA_WEIGHTS, axis=0)
+    supported = inner * np.sign(score) > .008
+    strength[~(supported | np.roll(supported, 180))] = 0
+    gate = np.clip((strength - .013) / .007, 0, 1)
+    gate = gaussian_filter1d(maximum_filter1d(gate, 21, mode="wrap"), 4, mode="wrap")
+    if not gate.any():
+        return
+    # Suppress point sources along a ray. Limit outer excursions by the
+    # typical inner signal so a crossing nebular ridge stays in the cloud.
+    smooth = gaussian_filter1d(median_filter(residual, (9, 1, 1)), 3, axis=0)
+    limit = 1.2 * np.median(smooth[12:45], axis=0)
+    smooth = np.clip(smooth, np.minimum(limit, 0), np.maximum(limit, 0))
+    taper = np.clip(radii / (.07 * half), 0, 1) * np.clip((.57 * half - radii) / (.21 * half), 0, 1)
+    rays = (smooth * (gate * taper)[..., None]).astype(np.float32)
+    y, x = np.ogrid[-half:half+1, -half:half+1]
+    angle = np.rad2deg(np.arctan2(y - dy, x - dx)) % 360
+    radius = np.minimum(len(rays) - 1, np.hypot(x - dx, y - dy) / radii[1, 0])
+    delta = cv2.remap(rays, angle.astype(np.float32), radius.astype(np.float32),
+                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+    # Fade out sub-quantization tails of the angular filter before they
+    # reach unrelated knots. Use one weight for all three colour channels.
+    amplitude = np.max(np.abs(delta), axis=2, keepdims=True)
+    delta *= np.clip((amplitude - .5 / 255) * 255, 0, 1)
+    # A dark ray is a deficit of stellar light. Return that light to the
+    # sky, conserving each pixel's sum and keeping both layers in range.
+    delta = np.clip(delta, np.maximum(-.42 * tile, patch - 1), np.minimum(.5 * patch, 1 - tile))
+    patch -= delta
+    tile += delta
+
+
+def attach_starnet_halos(starless: np.ndarray, xy: np.ndarray, sprites: StarSpriteAtlas, count: int) -> None:
+    """Move only smooth, radially coherent residual light into the owning cutout."""
+    h, w = starless.shape[:2]
+    atlas = sprites.atlas_rgb
+    angles = np.arange(96) * math.tau / 96
+    for slot in np.flatnonzero(sprites.star_indices >= len(xy) - count):
+        x, y = xy[sprites.star_indices[slot]]
+        cx, cy = round(float(x)), round(float(y))
+        uv = sprites.uv_rects[slot] * np.tile(atlas.shape[1::-1], 2)
+        u, v = np.rint(uv[:2] - (x - cx, y - cy)).astype(int)
+        half = round(float(uv[2] - uv[0])) // 2
+        if min(cx, w-1-cx, cy, h-1-cy) < half:
+            continue
+        radii = np.linspace(0, half, 40)
+        cols = (x + radii[:, None] * np.cos(angles)).astype(np.float32)
+        rows = (y + radii[:, None] * np.sin(angles)).astype(np.float32)
+        rings = cv2.remap(starless, cols, rows, cv2.INTER_LINEAR)
+        # A ridge crossing just a few rays cannot establish a stellar halo.
+        drops = rings[:6].mean(0) - rings[-6:].mean(0)
+        if np.quantile(drops @ _LUMA_WEIGHTS, .25) < .08:
+            continue
+        profile = np.median(rings - rings[-6:].mean(0), axis=1)
+        profile = cv2.GaussianBlur(profile, (1, 7), 1.2)
+        profile *= np.clip((half - radii[:, None]) / (.35 * half), 0, 1)
+        yy, xx = np.ogrid[-half:half+1, -half:half+1]
+        distance = np.hypot(xx + cx - x, yy + cy - y)
+        light = np.stack([np.interp(distance, radii, band) for band in profile.T], axis=-1)
+        patch = starless[cy-half:cy+half+1, cx-half:cx+half+1]
+        transfer = np.minimum(np.maximum(light, 0), .85 * patch).astype(np.float32)
+        patch -= transfer
+        tile = atlas[v:v+2*half+1, u:u+2*half+1]
+        tile += transfer
+        _attach_diffraction_rays(patch, tile, x - cx, y - cy)
 
 
 def augment_surrounding_starfield(
@@ -983,6 +1176,7 @@ def _unblended_centers(
 def _build_star_field(
     stars_rgb: np.ndarray, peak_xy: np.ndarray, sigma_px: np.ndarray, config: StarSeparationConfig,
     *, composite: np.ndarray | None = None, source_path: str | Path | None = None,
+    evidence_out: list | None = None,
 ) -> tuple[StarField, np.ndarray]:
     # Correct a pixel-center peak sample for the fitted fractional displacement.
     centers = np.rint(peak_xy).astype(np.intp)
@@ -1012,6 +1206,12 @@ def _build_star_field(
             hipparcos_sources=config.hipparcos_sources, min_parallax_snr=config.min_parallax_snr,
             deeper=config.deeper_starfield,
         )
+        if config.supplement is not None:
+            matches = config.supplement(matches, match_xy, magnitude, config.gaia_sources, camera_z,
+                                        nebula_pc=config.nebula_distance_pc)
+        if evidence_out is not None and matches.evidence is not None:
+            from .catalog_quality import grade_matches
+            evidence_out.append(grade_matches(matches.evidence, match_xy, magnitude, colors))
         z, confidences, source_codes = matches.z, matches.confidences, matches.source_codes
     else:
         z = assign_star_depths(magnitude, camera_z=camera_z, seed=config.seed, deeper=config.deeper_starfield)
@@ -1046,13 +1246,16 @@ def separate_stars_and_nebula(
         if rgb is not None and (not np.isfinite(rgb).all() or np.any((rgb < 0.0) | (rgb > 1.0))):
             raise ValueError(f"{name} must contain only finite RGB values in [0, 1]")
 
+    ran_starnet = False
+    halo_count = 0
     if starless is None and stars_rgb is None and config.prefer_starnet:
         if cli := find_starnet_cli(config.starnet_cli):
             try:
                 cache = {} if config.starnet_cache_dir is None else {"cache_dir": config.starnet_cache_dir}
                 starless = run_starnet_cli(composite, cli, **cache)
-            except (OSError, ValueError, cv2.error, subprocess.SubprocessError):
-                pass
+                ran_starnet = True
+            except (OSError, ValueError, cv2.error, subprocess.SubprocessError) as exc:
+                logging.getLogger(__name__).warning("StarNet2 failed, using built-in separation: %s", exc)
 
     if starless is not None or stars_rgb is not None:
         if stars_rgb is None:
@@ -1060,6 +1263,9 @@ def separate_stars_and_nebula(
         if starless is None:
             starless = np.maximum(composite - stars_rgb, 0.0)
         peak_xy, sigma_px = _detect_peaks(stars_rgb)
+        if ran_starnet and config.deeper_starfield and not config.preserve_galaxy_core:
+            peak_xy, sigma_px = _restore_starnet_slopes(composite, starless, stars_rgb, peak_xy, sigma_px)
+            peak_xy, sigma_px, halo_count = _recover_starnet_halos(composite, starless, peak_xy, sigma_px)
     else:
         peak_xy, sigma_px = _detect_peaks(composite)
         peak_xy, sigma_px = _saturated_cores(composite, peak_xy, sigma_px,
@@ -1094,8 +1300,10 @@ def separate_stars_and_nebula(
         peak_xy, sigma_px = peak_xy[keep], sigma_px[keep]
 
     single_photo = image_set.starless is None and image_set.stars is None
+    evidence = []
     stars, peak_xy = _build_star_field(
-        stars_rgb, peak_xy, sigma_px, config, composite=composite,
+        stars_rgb, peak_xy, sigma_px, config, composite=composite, evidence_out=evidence,
         source_path=image_set.source_path if config.deeper_starfield and single_photo else None,
     )
-    return SeparatedScene(starless=starless, stars_rgb=stars_rgb, stars=stars, peak_xy=peak_xy)
+    return SeparatedScene(starless=starless, stars_rgb=stars_rgb, stars=stars, peak_xy=peak_xy,
+                          halo_count=halo_count, evidence=evidence[0] if evidence else None)

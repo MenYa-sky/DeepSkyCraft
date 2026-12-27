@@ -22,7 +22,7 @@ from PIL import Image
 from ._env import setting
 from .camera_track import MAX_KEYS, ViewKey, compile_track, duration as track_duration, preview_indices
 from .astro_catalog import (
-    GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache,
+    GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache, MatchEvidence,
     _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_gaia_footprint, query_hipparcos_cone,
     photo_target_hint, query_widefield_catalog_stars, resolve_target_hint, solve_image_wcs, use_wide_gaia,
 )
@@ -66,7 +66,7 @@ from .renderers.wgpu_multiplane_renderer import MultiplaneRenderConfig, WgpuMult
 from .renderers.wgpu_volume_renderer import VolumeRenderConfig, WgpuVolumeRenderer
 from .star_separation import (
     SeparatedScene, StarSeparationConfig, StarSpriteAtlas, augment_starship_corridor_starfield,
-    augment_surrounding_starfield, extract_star_sprite_atlas, separate_stars_and_nebula,
+    attach_starnet_halos, augment_surrounding_starfield, extract_star_sprite_atlas, separate_stars_and_nebula,
 )
 from .video_export import VideoWriter, _crop_fractions, resolve_output_dimensions, transcode_share_video
 from .volume_grid import NebulaVolume, VolumeGridConfig, build_nebula_volume
@@ -113,8 +113,11 @@ class VolumeSceneConfig:
     depth_map_path: Path | None = None
     thickness_map_path: Path | None = None
     cavity_mode: bool = False
+    catalog_mode: str = "standard"
 
     def __post_init__(self) -> None:
+        if self.catalog_mode not in ("fast", "standard", "deep"):
+            raise ValueError("Unknown catalog mode")
         if self.astrometry_hint is not None and not isinstance(self.astrometry_hint, str):
             raise ValueError("astrometry_hint must be a string")
         if self.target_type not in TARGET_TYPES:
@@ -198,6 +201,8 @@ class PreparedVolumeScene:
     thickness_input: np.ndarray | None = None
     stars_image: np.ndarray | None = None
     gaia_requested: bool = False
+    catalog_mode: str = "standard"
+    evidence: MatchEvidence | None = None
     single_image: bool = False
     residual_star_count: int = 0
     wcs_center_radec: tuple[float, float] | None = None
@@ -301,6 +306,7 @@ class PreparedVolumeScene:
         sources = ()
         if self.gaia_requested and self.wcs_center_radec and self.wcs_fov_deg:
             sources = query_widefield_catalog_stars(*self.wcs_center_radec, inner_fov_deg=self.wcs_fov_deg,
+                                                    **({"allow_network": False} if self.catalog_mode == "fast" else {}),
                                                     cache_dir=_ROOT / ".cache" / "gaia", cancel_event=cancel_event)
         check_cancelled(cancel_event)
         stars = augment_starship_corridor_starfield(
@@ -375,6 +381,7 @@ def _volume_star_config(
     image_set: SceneImageSet, grid: VolumeGridConfig | HdCloudConfig, use_gaia: bool, prefer_starnet: bool,
     astrometry_hint: str | None = None, on_progress: Progress | None = None,
     cancel_event: threading.Event | None = None,
+    catalog_mode: str = "standard",
 ) -> tuple[StarSeparationConfig, str | None]:
     check_cancelled(cancel_event)
     hd = isinstance(grid, HdCloudConfig)
@@ -408,7 +415,7 @@ def _volume_star_config(
         wcs = _scale_wcs(solution.wcs, solution.wcs.pixel_shape, (image_set.width, image_set.height))
         cone = GaiaCone(solution.ra_center_deg, solution.dec_center_deg, solution.fov_radius_deg * 1.05)
         wide = use_wide_gaia(solution)
-        stage = "gaia_wide" if wide else "gaia"
+        stage = "gaia_fast" if catalog_mode == "fast" else ("gaia_wide" if wide else "gaia")
         _build_stage(1, stage, on_progress, cancel_event)
         cache = GaiaCatalogCache(_ROOT / ".cache" / "gaia")
         sources = cache.load(cone)
@@ -427,9 +434,10 @@ def _volume_star_config(
         return config, solver
     # Legacy cone results may only cover part of a wide frame. Keep them as
     # an offline fallback, without letting them shadow the full-field cache.
+    options = {"allow_network": False} if catalog_mode == "fast" else {}
     if sources is None or wide:
         try:
-            footprint = query_gaia_footprint(solution, cache=cache, cancel_event=cancel_event)
+            footprint = query_gaia_footprint(solution, cache=cache, cancel_event=cancel_event, **options)
             if footprint is not None:
                 sources = footprint
         except CancelledError:
@@ -438,7 +446,7 @@ def _volume_star_config(
             _LOG.warning("Gaia footprint unavailable (%s), falling back to cone search", type(exc).__name__)
     if sources is None:
         try:
-            sources = query_gaia_dr3_cone(cone, cache=cache, cancel_event=cancel_event)
+            sources = query_gaia_dr3_cone(cone, cache=cache, cancel_event=cancel_event, **options)
         except CancelledError:
             raise
         except Exception as exc:
@@ -446,11 +454,18 @@ def _volume_star_config(
     hipparcos = None
     if hd:
         check_cancelled(cancel_event)
+        if catalog_mode != "fast":
+            _build_stage(1, "hipparcos", on_progress, cancel_event)
         try:
             hipparcos = query_hipparcos_cone(cone, cache=HipparcosCatalogCache(task_cache / "hipparcos"),
-                                            cancel_event=cancel_event)
+                                            cancel_event=cancel_event, **options)
         except OSError as exc:
             _LOG.warning("Hipparcos cache unavailable (%s)", type(exc).__name__)
+    if catalog_mode == "deep" and sources and not (setting("GAIA_TAP_URL") or "").strip():
+        from .catalog_supplement import supplement
+        config = replace(config, supplement=partial(
+            supplement, solution=replace(solution, wcs=wcs), cache=cache, cancel=cancel_event,
+            progress=partial(_build_stage, 2, "gaia_deep", on_progress, cancel_event)))
     return replace(config, gaia_wcs=wcs, gaia_sources=sources, hipparcos_sources=hipparcos), solver
 
 
@@ -485,12 +500,13 @@ def _reconstruct_volume(
     *,
     use_gaia: bool,
     prefer_starnet: bool = False,
+    catalog_mode: str = "standard",
     astrometry_hint: str | None = None,
     on_progress: Progress | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[PreparedVolumeScene, int]:
     star_config, solver = _volume_star_config(image_set, grid, use_gaia, prefer_starnet, astrometry_hint,
-                                            on_progress, cancel_event)
+                                            on_progress, cancel_event, catalog_mode)
     _build_stage(2, "separate", on_progress, cancel_event)
     layers = separate_stars_and_nebula(image_set, star_config)
     check_cancelled(cancel_event)
@@ -507,6 +523,7 @@ def _reconstruct_volume(
     scene = PreparedVolumeScene(
         image_set.name, reference, volume, layers.stars, focus_xy, solver, matched, build_sec,
         volume.aspect, _native_photometry=native_photometry,
+        evidence=layers.evidence, star_peak_xy=layers.peak_xy,
         auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus_xy), starless_working=layers.starless,
         **_voyage_wcs(star_config),
     )
@@ -564,6 +581,7 @@ def _reconstruct_hd_cloud(
     use_gaia: bool, prefer_starnet: bool = False, on_progress: Progress | None = None,
     local_edits: Sequence[LocalEdit] = (), depth_preset: str = "auto",
     cavity_mode: bool = False,
+    catalog_mode: str = "standard",
     astrometry_hint: str | None = None, depth_input: np.ndarray | None = None, thickness_input: np.ndarray | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[PreparedVolumeScene, int]:
@@ -580,7 +598,7 @@ def _reconstruct_hd_cloud(
         detection = replace(image_set, composite=cv2.resize(image_set.composite, detector_size,
                                                              interpolation=cv2.INTER_AREA))
     star_config, solver = _volume_star_config(detection, config, use_gaia, prefer_starnet, astrometry_hint,
-                                               on_progress, cancel_event)
+                                               on_progress, cancel_event, catalog_mode)
     _build_stage(2, "separate", on_progress, cancel_event)
     if depth_preset == "galaxy":
         star_config = replace(star_config, preserve_galaxy_core=True)
@@ -599,11 +617,14 @@ def _reconstruct_hd_cloud(
     # More resolved PSFs need wide cutouts rather than 17px compact cores.
     wide_cutouts = 1536 if scale > 1 else 384
     sprites = extract_star_sprite_atlas(layers.stars_rgb, layers.peak_xy, stars, tile_size=tile_size,
-                                        max_sprites=wide_cutouts, fov_y_deg=config.fov_y_deg, compact_tiles=True)
+                                        max_sprites=wide_cutouts, fov_y_deg=config.fov_y_deg, compact_tiles=True,
+                                        halo_count=layers.halo_count)
     starless = layers.starless
     stars_image = layers.stars_rgb
     if image_set.starless is None and image_set.stars is None:
         starless = np.minimum(starless + sprites.uncaptured_halo, image_set.composite)
+        if layers.halo_count:
+            attach_starnet_halos(starless, layers.peak_xy, sprites, layers.halo_count)
         stars_image = image_set.composite - starless
     sprites = replace(sprites, uncaptured_halo=None)
     check_cancelled(cancel_event)
@@ -622,6 +643,7 @@ def _reconstruct_hd_cloud(
         auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus),
         depth_input=depth_input, thickness_input=thickness_input, stars_image=_rgb8(stars_image),
         starless_working=starless, star_peak_xy=layers.peak_xy, depth_config=depth_config,
+        evidence=layers.evidence,
         hd_config=config, local_edits=tuple(local_edits), _reflection_source=reflection_source, **_voyage_wcs(star_config),
     )
     return scene, len(star_config.gaia_sources or ())
@@ -693,11 +715,13 @@ def prepare_volume_scene(
         reference = np.asarray(photo.convert("RGB"))
     scene, _ = reconstruct(
         images, reference, grid, use_gaia=cfg.use_gaia, prefer_starnet=cfg.prefer_starnet, astrometry_hint=cfg.astrometry_hint,
+        catalog_mode=cfg.catalog_mode,
         on_progress=on_progress, cancel_event=cancel_event,
     )
     check_cancelled(cancel_event)
     scene = replace(
         scene, resolved_target_type=target, gaia_requested=cfg.use_gaia, single_image=not layers,
+        catalog_mode=cfg.catalog_mode,
         residual_star_count=_count_residual_stars(scene.starless_working) if scene.engine == "hd_cloud" and not layers else 0,
         _sample_dir=path if path.is_dir() else None, _input_paths=tuple(input_paths),
         _detail_source=detail_source if not layers or "starless" in layers else None,
@@ -786,9 +810,34 @@ def export_intermediate_maps(scene: PreparedVolumeScene, out_dir: str | Path) ->
     return paths
 
 
-def _star_distance_view(scene: PreparedVolumeScene) -> np.ndarray:
+def catalog_mask(scene: PreparedVolumeScene, selection: str) -> np.ndarray:
+    codes = scene.stars.source_codes
+    ev = scene.evidence
+    if selection == "all":
+        return np.ones(len(codes), bool)
+    if selection == "catalog":
+        return codes != 0
+    if selection == "estimated":
+        return codes == 0
+    if selection == "hip":
+        return codes == HIPPARCOS_DEPTH_SOURCE
+    if selection == "gaia":
+        return codes == GAIA_DR3_DEPTH_SOURCE
+    if selection == "extra":
+        return ev.supplemental if ev is not None else np.zeros(len(codes), bool)
+    if selection == "high":
+        if ev is None or ev.identity is None:
+            return np.zeros(len(codes), bool)
+        return (ev.identity == 3) & (ev.distance == 3)
+    raise ValueError("Unknown catalog filter")
+
+
+def _star_distance_view(scene: PreparedVolumeScene, selection: str = "all", overlay: bool = False) -> np.ndarray:
     height, width = scene.volume.main_depth.shape
     frame = np.full((height, width, 3), (8, 12, 22), np.uint8)
+    if overlay:
+        photo = cv2.resize(scene.reference_preview, (width, height), interpolation=cv2.INTER_AREA)
+        cv2.addWeighted(photo, .52, frame, .48, 0, dst=frame)
     stars = scene.stars
     if stars.count:
         z = stars.positions[:, 2]
@@ -797,12 +846,17 @@ def _star_distance_view(scene: PreparedVolumeScene) -> np.ndarray:
         colors = np.array([(127, 172, 255), (246, 247, 245), (255, 173, 76)])
         palette = np.column_stack([np.interp(depth, [0, 0.5, 1], channel) for channel in colors.T]).astype(int)
         positions = np.rint(scene.star_peak_xy).astype(int)
-        indices = np.argsort(stars.source_codes != 0, kind="stable")
+        visible = np.flatnonzero(catalog_mask(scene, selection))
+        indices = visible[np.argsort(stars.source_codes[visible] != 0, kind="stable")]
         for i in indices:
             position = tuple(positions[i])
             color = palette[i].tolist()
             matched = stars.source_codes[i] != 0
-            cv2.circle(frame, position, 4 if matched else 2, color, 1 if matched else -1, cv2.LINE_AA)
+            radius = 4 if matched else 2
+            if overlay and matched:
+                radius = 6
+                cv2.circle(frame, position, radius, (8, 12, 22), 4, cv2.LINE_AA)
+            cv2.circle(frame, position, radius, color, (2 if overlay else 1) if matched else -1, cv2.LINE_AA)
     return frame
 
 
@@ -841,7 +895,8 @@ def render_camera_route(scene: PreparedVolumeScene, camera: CameraExportConfig, 
     return result
 
 
-def render_auxiliary_view(scene: PreparedVolumeScene, view_kind: str) -> np.ndarray:
+def render_auxiliary_view(scene: PreparedVolumeScene, view_kind: str, *, star_filter: str = "all",
+                          overlay: bool = False) -> np.ndarray:
     """Render an image-aligned HD depth or dust diagnostic as uint8 RGB."""
     cloud = scene.volume
     if not isinstance(cloud, HdNebulaCloud):
@@ -855,7 +910,7 @@ def render_auxiliary_view(scene: PreparedVolumeScene, view_kind: str) -> np.ndar
         scale = max(cloud.config.cloud_thickness, 1e-6)
         return cv2.cvtColor(_rgb8(cloud.main_thickness / scale), cv2.COLOR_GRAY2RGB)
     if view_kind == "star_distance":
-        return _star_distance_view(scene)
+        return _star_distance_view(scene, star_filter, overlay)
     if view_kind == "dust":
         gray = 0.38 * cv2.cvtColor(cloud.underlay_rgb, cv2.COLOR_RGB2GRAY)[..., None]
         amber = np.array((1.0, 0.68, 0.32), dtype=np.float32)

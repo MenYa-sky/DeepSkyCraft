@@ -34,6 +34,7 @@ def _parse_focus(value: str) -> tuple[float, float] | None:
 
 
 def _add_scene_arguments(render: argparse.ArgumentParser, *, gallery: bool = False) -> None:
+    render.add_argument("--catalog-mode", choices=("fast", "standard", "deep"), default="standard")
     if gallery:
         render.add_argument("--target", nargs=3, action="append", required=True, metavar=("ID", "NAME", "SAMPLE"),
                             help="Repeat for each target. SAMPLE is a photo or sample directory.")
@@ -143,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     scene_cfg = VolumeSceneConfig(
         args.sample, starless_path=args.starless, stars_path=args.stars, volume_mode=args.volume_mode,
         grid_long_edge=args.grid_long_edge, depth_slices=args.depth_slices, use_gaia=args.gaia,
+        catalog_mode=args.catalog_mode,
         prefer_starnet=args.prefer_starnet, seed=args.seed, engine=args.engine, depth_range=args.depth_range,
         cloud_thickness=args.cloud_thickness, depth_samples=args.depth_samples, target_type=args.target_type,
     )

@@ -38,6 +38,20 @@ def load_photo(w, tmp_path):
     return rgb
 
 
+def test_starnet_new_source_and_project_settings(studio, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(ui, "local_starnet_enabled", lambda: True)
+    load_photo(studio, tmp_path)
+    cfg = studio._scene_config()
+    assert cfg.prefer_starnet
+    studio._restore_scene_settings(replace(cfg, prefer_starnet=False))
+    assert not studio.prefer_starnet.isChecked()
+    assert not studio._scene_config().prefer_starnet
+    studio._restore_scene_settings(cfg)
+    assert studio.prefer_starnet.isChecked()
+
+
 def test_opening_and_home(studio, tmp_path):
     w = studio
     assert ICON.is_file() and not w.windowIcon().pixmap(64).isNull()

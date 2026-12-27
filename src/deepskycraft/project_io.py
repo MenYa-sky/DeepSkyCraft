@@ -58,6 +58,8 @@ def project_save_path(path: Path) -> Path:
 def _project_payload(state: ProjectState) -> dict:
     _validate_settings(state)
     scene, camera = asdict(state.scene_config), asdict(state.camera_config)
+    if scene["catalog_mode"] == "standard":
+        del scene["catalog_mode"]
     for name in ("sample_path", *_LAYER_PATHS):
         if scene[name] is not None:
             scene[name] = os.fspath(scene[name])
