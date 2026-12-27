@@ -179,6 +179,71 @@ def test_gaia_cone_cache_and_query(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert "SELECT TOP 5" in calls[1] and "phot_g_mean_mag <= 12.0" in calls[1]
 
 
+def test_harvard_gaia_retry_and_cache(tmp_path, monkeypatch):
+    from astroquery import vizier
+
+    calls = []
+    cone = astro.GaiaCone(130, 20, 0.6)
+    cache = astro.GaiaCatalogCache(tmp_path)
+    monkeypatch.delenv("DEEPSKYCRAFT_GAIA_TAP_URL", raising=False)
+
+    def offline(endpoint, *args):
+        calls.append(endpoint)
+        raise TimeoutError
+
+    class Harvard:
+        def __init__(self, **kwargs):
+            assert kwargs["vizier_server"] == "vizier.cfa.harvard.edu"
+            assert kwargs["row_limit"] == 8000 and kwargs["timeout"] == 20
+            assert kwargs["column_filters"] == {"Gmag": "<=16.5"}
+            assert "+Gmag" in kwargs["columns"]
+
+        def query_region(self, center, *, radius, catalog, cache):
+            assert center.ra.deg == 130 and radius.to_value("deg") == 0.6
+            assert catalog == "I/355/gaiadr3" and not cache
+            calls.append("harvard")
+            if calls.count("harvard") == 1:
+                raise TimeoutError
+            return {catalog: catalog_table()}
+
+    def catalog_table():
+        from astropy.table import Table
+        return Table({"Source": [661265676135239041], "RA_ICRS": [130.1], "DE_ICRS": [20.1],
+                      "Plx": [5.4], "e_Plx": [0.1], "Gmag": [12.0],
+                      "BP-RP": MaskedColumn([0.0], mask=[True])})
+
+    monkeypatch.setattr(astro, "_query_gaia_tap", offline)
+    monkeypatch.setattr(vizier, "Vizier", Harvard)
+    result = astro.query_gaia_dr3_cone(cone, cache=cache)
+    assert result == (astro.GaiaSource(661265676135239041, 130.1, 20.1, 5.4, 0.1, 12.0, None),)
+    assert astro.query_gaia_dr3_cone(cone, cache=cache) == result
+    esa, aip, gavo = astro._GAIA_TAP_ENDPOINTS
+    assert calls == [esa, aip, "harvard", gavo, "harvard"]
+
+
+@pytest.mark.parametrize("error, attempts", [(TimeoutError, 2), (ValueError, 1)])
+def test_harvard_failure_is_bounded_and_not_cached(tmp_path, monkeypatch, error, attempts):
+    cone = astro.GaiaCone(130, 20, 0.6)
+    cache = astro.GaiaCatalogCache(tmp_path)
+    harvard = Mock(side_effect=error)
+    monkeypatch.setattr(astro, "_query_gaia_tap", Mock(side_effect=TimeoutError))
+    monkeypatch.setattr(astro, "_query_gaia_vizier", harvard)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        astro.query_gaia_dr3_cone(cone, cache=cache)
+    assert harvard.call_count == attempts and cache.load(cone) is None
+
+
+def test_unique_catalog_ids_choose_closest_detection():
+    wcs = _test_wcs()
+    peaks = np.array([[10.4, 10], [10, 10], [30, 30], [30, 30], [50, 50]])
+    gaia = [_source(wcs, (10, 10), 7, 5, .1), _source(wcs, (50.2, 50), 7, 5, .1)]
+    hip = [_source(wcs, (10, 10), 8, 5, .1), _source(wcs, (30, 30), 7, 3, .2)]
+    result = astro.match_stars_to_gaia(peaks, np.arange(5), wcs, gaia, hipparcos_sources=hip,
+                                       camera_z=2.4, seed=12)
+    np.testing.assert_array_equal(result.source_codes, [0, 1, 2, 0, 0])
+    assert result.matched_count == 2
+
+
 def test_match_stars_to_gaia() -> None:
     wcs = _test_wcs()
     peaks = np.array([[8, 9], [20, 21], [30, 31], [40, 41], [50, 51], [60, 61]])
