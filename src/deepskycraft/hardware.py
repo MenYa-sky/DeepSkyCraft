@@ -25,7 +25,7 @@ class HardwareRecommendation:
     preview_width: int
 
 
-def _system_memory() -> float | None:
+def _system_memory(*, available: bool = False) -> float | None:
     try:
         if os.name == "nt":
             class MemoryStatus(ctypes.Structure):
@@ -37,14 +37,27 @@ def _system_memory() -> float | None:
             status = MemoryStatus()
             status.length = ctypes.sizeof(status)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-                return status.physical / 2**30
+                return (status.available if available else status.physical) / 2**30
         else:
-            size = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+            size = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES" if available else "SC_PHYS_PAGES")
             if size > 0:
                 return size / 2**30
     except (AttributeError, OSError, ValueError):
         pass
     return None
+
+
+def preview_cache_mib(profile: HardwareProfile | None) -> int:
+    """CPU frame storage. Leave space for the scene, live edits and shared GPU memory."""
+    ram = profile.ram_gb if profile else None
+    vram = profile.vram_gb if profile else None
+    limit = min(1536, int(48 * (ram or 8)))
+    if not vram or vram < 4:
+        limit = min(limit, 384)
+    free = _system_memory(available=True)
+    if free is not None:
+        limit = min(limit, int(free * 128))
+    return max(16, limit)
 
 
 def _adapter_info() -> dict:

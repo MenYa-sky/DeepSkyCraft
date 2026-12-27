@@ -90,7 +90,7 @@ def _camera_config(args):
     return CameraExportConfig(
         args.camera, args.dolly, orbit, args.focus, args.duration, args.fps, args.width, args.out_dir,
         focus_b_xy=args.focus_b, aspect_preset=args.aspect, also_export_1080p=getattr(args, "also_1080p", False),
-        motion_profile=args.motion_profile,
+        motion_profile=args.motion_profile, encoder=getattr(args, "encoder", "libx264"),
         speed_curve=tuple(getattr(args, "speed_curve", None) or ()),
     )
 
@@ -99,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m deepskycraft.cli", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     render = sub.add_parser("render", help="Build and export a 3D flythrough")
+    render.add_argument("--encoder", choices=("libx264", "h264_nvenc"), default="libx264")
     web = sub.add_parser("export-web", help="Export an offline WebGL2 viewer to <out-dir>/<sample>_web/")
     gallery = sub.add_parser("export-gallery", help="Export multiple targets with one shared offline WebGL2 viewer")
     gallery.add_argument("--default-id", help="Initial target ID (defaults to the first target)")

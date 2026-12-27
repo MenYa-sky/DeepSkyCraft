@@ -53,9 +53,10 @@ from .contracts import CameraPath, CameraPose, SceneImageSet, StarField, default
 from .cloud_drift import build_drift_field, drift_composition, drift_stars, recover_cloud_detail, reflection_members
 from .local_volume import reconstruct_volume
 from .cloud_detail import PhotoSource, build_detail
+from .cluster_depth import align_reflection_group
 from .cloud_lighting import illuminate_volume
 from .reveal_path import RevealPlan, luminous_focus, plan_reveal
-from .hd_cloud import HdCloudConfig, HdNebulaCloud, build_hd_nebula_cloud
+from .hd_cloud import HdCloudConfig, HdNebulaCloud, build_hd_nebula_cloud, passage_relief
 from .hardware import gpu_vram_gb
 from .io_loader import _find_layer, load_image_rgb_float32
 from .multiplane_nebula import MultiplaneNebulaCloud, build_multiplane_nebula, is_widefield_nebula
@@ -149,6 +150,7 @@ class CameraExportConfig:
     use_track: bool = True
     template_duration_sec: float | None = None
     motion_profile: str = "auto"
+    encoder: str = "libx264"
     speed_curve: tuple[float, ...] = ()
 
     @property
@@ -167,6 +169,8 @@ class CameraExportConfig:
     def __post_init__(self) -> None:
         if self.motion_profile not in MOTION_PROFILES:
             raise ValueError("无效的运镜节奏")
+        if self.encoder not in ("libx264", "h264_nvenc"):
+            raise ValueError("无效的视频编码器")
         if not isinstance(self.speed_curve, tuple):
             raise ValueError("无效的速度曲线")
         if self.speed_curve:
@@ -244,6 +248,7 @@ class PreparedVolumeScene:
     _track_plan: tuple | None = field(default=None, init=False, repr=False, compare=False)
     _motion_plan: tuple | None = field(default=None, init=False, repr=False, compare=False)
     _paced_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
+    _passage_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
     _reveal_plan: tuple[tuple, RevealPlan] | None = field(default=None, init=False, repr=False, compare=False)
     _starship_preview_cached: tuple[int, PreparedVolumeScene] | None = field(
         default=None, init=False, repr=False, compare=False,
@@ -1123,6 +1128,20 @@ def _scene_for_camera(
     preview_edge: int | None = None,
 ) -> PreparedVolumeScene:
     check_cancelled(cancel_event)
+    if (camera_mode in ("nebula_canyon", "orbit_reveal") and isinstance(scene.volume, HdNebulaCloud)
+            and scene.resolved_target_type in ("emission", "dark_dust") and not scene.local_edits
+            and scene.depth_input is None and scene.thickness_input is None):
+        if scene._passage_cached is not None:
+            return scene._passage_cached
+        with scene._starship_lock:
+            if scene._passage_cached is None:
+                check_cancelled(cancel_event)
+                volume = passage_relief(scene.volume)
+                check_cancelled(cancel_event)
+                if volume is scene.volume:
+                    return scene
+                object.__setattr__(scene, "_passage_cached", replace(scene, volume=volume))
+        return scene._passage_cached
     if camera_mode in REVEAL_CAMERAS:
         grid = scene.volume.local_volume if isinstance(scene.volume, HdNebulaCloud) else None
         immersive = camera_mode == "cloud_immersion"
@@ -1249,6 +1268,13 @@ def _paced_scene(scene: PreparedVolumeScene) -> PreparedVolumeScene:
     if scene._paced_cached is not None:
         return scene._paced_cached
     stars = stabilize_estimates(scene.stars, default_camera_z(scene.volume.fov_y_deg), scene.evidence)
+    if (scene._reflection_source is not None and scene.star_peak_xy is not None
+            and scene.starless_working is not None and scene.depth_input is None and not scene.local_edits):
+        stars = align_reflection_group(
+            stars, scene._reflection_source[0], scene.star_peak_xy, scene.evidence,
+            scene.starless_working, scene.volume.main_depth, scene.volume.front_depth,
+            default_camera_z(scene.volume.fov_y_deg),
+        )
     if stars is scene.stars:
         return scene
     sprites = scene.sprites
@@ -1276,10 +1302,30 @@ def _preview_dimensions(video_w: int, video_h: int, long_edge: int) -> tuple[int
     return max(1, long_edge * video_w // video_h), long_edge
 
 
-def _exposure_config(config, path: CameraPath, index: int, immersive: bool):
+def _pose_at_tick(path: CameraPath, tick: float) -> CameraPose:
+    """Sample a fractional export tick in camera space, before rendering any pixels."""
+    tick = min(path.num_frames - 1, max(0., tick))
+    i = int(tick)
+    a = path.poses[i]
+    t = tick - i
+    if t == 0.:
+        return a
+    b = path.poses[i+1]
+
+    def mix(u, v):
+        return tuple(x + t*(y-x) for x, y in zip(u, v))
+
+    return replace(a, eye=mix(a.eye, b.eye), target=mix(a.target, b.target), up=mix(a.up, b.up),
+                   fov_y_deg=a.fov_y_deg + t*(b.fov_y_deg - a.fov_y_deg))
+
+
+def _exposure_config(config, path: CameraPath, index: float, immersive: bool, *, paced_motion: bool = False):
     """Use adjacent export poses even when a preview skips intermediate frames."""
-    if immersive and 0 < index < path.num_frames - 1:
-        return replace(config, shutter_poses=(path.poses[index - 1], path.poses[index + 1]))
+    if (immersive or paced_motion) and isinstance(config, HdCloudRenderConfig) and 0 < index < path.num_frames - 1:
+        return replace(config, shutter_poses=(_pose_at_tick(path, index - 1), _pose_at_tick(path, index + 1)))
+    # Keep detail enhancement at a one-way destination without smearing the endpoint.
+    if paced_motion and isinstance(config, HdCloudRenderConfig) and index == path.num_frames - 1:
+        return replace(config, shutter_poses=(path.poses[-1], path.poses[-1]))
     return config
 
 
@@ -1339,7 +1385,8 @@ def _render_preview_with_pose(
         if isinstance(config, HdCloudRenderConfig):
             config = replace(config, closeup_sharpen=cam_cfg.post_process.closeup_sharpen,
                              micro_filament=cam_cfg.post_process.micro_filament)
-        exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion")
+        exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion",
+                                    paced_motion=cam_cfg.paced)
         pair = PreviewSources() if sources is not None else None
         rgb = _preview_sample(renderer, exposure, pose, focus, cam_cfg, pair, cancel_event)
         return rgb, pair.before[0] if pair else None, pair.focus_uv[0] if pair else None
@@ -1376,6 +1423,7 @@ def render_single_preview_frame(
 
 def render_preview_sequence(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, *, preview_width: int = _DEFAULT_PREVIEW_EDGE, max_frames: int = 360,
+    preview_fps: int | None = None, cache_mib: int = 384,
     on_progress: Progress | None = None, cancel_event: threading.Event | None = None,
     sources: PreviewSources | None = None,
     on_sample: Callable | None = None, start_fraction: float = 0.,
@@ -1386,12 +1434,17 @@ def render_preview_sequence(
     A cancelled render returns an empty sequence and zero FPS. When a cancel
     event is supplied, native work and progress callbacks run on a worker.
     """
+    if preview_fps not in (None, 24, 30) or cache_mib < 1:
+        raise ValueError("Expected a 24 or 30 fps preview and a positive cache budget")
     if preview_width < 2 or max_frames < 1:
         raise ValueError("preview_width must be at least 2 and max_frames must be positive")
     try:
         check_cancelled(cancel_event)
+        sequence = partial(_render_preview_sequence, scene, cam_cfg, preview_width, max_frames,
+                           on_progress, cancel_event, sources, on_sample, start_fraction,
+                           preview_fps=preview_fps, cache_mib=cache_mib)
         if cancel_event is None:
-            return _render_preview_sequence(scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event, sources, on_sample, start_fraction)
+            return sequence()
 
         # A GPU upload/readback or native image operation can be in flight
         # when stopped. Let the same thread finish it and release its resources.
@@ -1400,9 +1453,7 @@ def render_preview_sequence(
 
         def render() -> None:
             try:
-                result.set_result(_render_preview_sequence(
-                    scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event, sources, on_sample, start_fraction,
-                ))
+                result.set_result(sequence())
             except BaseException as exc:
                 result.set_exception(exc)
             finally:
@@ -1421,6 +1472,7 @@ def _render_preview_sequence(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, preview_width: int, max_frames: int,
     on_progress: Progress | None, cancel_event: threading.Event | None, sources: PreviewSources | None = None,
     on_sample: Callable | None = None, start_fraction: float = 0.,
+    *, preview_fps: int | None = None, cache_mib: int = 384,
 ) -> tuple[list[np.ndarray], float]:
     check_cancelled(cancel_event)
     if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
@@ -1428,12 +1480,19 @@ def _render_preview_sequence(
     path, focus = build_camera_path_for_scene(scene, cam_cfg, cancel_event=cancel_event)
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     width, height = _preview_dimensions(video_w, video_h, preview_width)
-    # Bound both RGB buffers on large monitors. Never sample more slots
-    # than the encoded path has distinct frames.
-    per_frame = width * height * 3 * (2 if sources is not None else 1)
-    budget = max(2, 384 * 1024**2 // per_frame)
-    count = min(max_frames, path.num_frames, budget, max(20, round(cam_cfg.duration_sec * 24)))
-    indices = preview_indices(cam_cfg, count)
+    # Reserve an extra graded buffer while a new detail pass replaces an
+    # existing comparison. The reference pass must retain its original slots.
+    buffers = 1 if sources is None else (3 if preview_fps else 2)
+    budget = max(2, cache_mib * 1024**2 // (width * height * 3 * buffers))
+    count = min(max_frames, path.num_frames, budget, max(2, round(cam_cfg.duration_sec * (preview_fps or 24))))
+    if sources is not None and sources.reference is not None:
+        count = len(sources.reference)
+    # Preserve authored key arrivals and legacy requests for exact export
+    # frames. Workbench templates run on a uniform fractional clock.
+    if not cam_cfg.authored and (preview_fps or cam_cfg.paced):
+        indices = np.linspace(0., path.num_frames - 1, count)
+    else:
+        indices = preview_indices(cam_cfg, count)
     count = len(indices)
     first = (int(np.argmin(np.abs(indices - start_fraction * (path.num_frames - 1))))
              if 0 < start_fraction < 1 else 0)
@@ -1458,8 +1517,9 @@ def _render_preview_sequence(
             check_cancelled(cancel_event)
             slot = (first + done - 1) % count
             index = indices[slot]
-            pose = path.poses[index]
-            exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion")
+            pose = _pose_at_tick(path, index)
+            exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion",
+                                        paced_motion=cam_cfg.paced)
             pair = PreviewSources() if sources is not None else None
             if pair is not None and sources.reference is not None:
                 pair.reference = [sources.reference[slot]]
@@ -1680,8 +1740,8 @@ def export_scene_video(
         center_peak_crop=cam_cfg.camera_mode != "turntable",
         native_photometry=scene._native_photometry, sprites=scene.sprites, on_progress=on_progress,
         post_process=cam_cfg.post_process, focus_xy=focus,
-        dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus", "galactic_pan"),
-        starship=starship, photo_star_count=scene.photo_star_count,
+        dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus", "galactic_pan"), paced_motion=cam_cfg.paced,
+        starship=starship, photo_star_count=scene.photo_star_count, encoder=cam_cfg.encoder,
         cancel_event=cancel_event,
     )
     metrics.update(
@@ -1894,8 +1954,10 @@ def _render_volume_video(
     post_process: PostProcessConfig = PostProcessConfig(),
     focus_xy: tuple[float, float] = (0.0, 0.0),
     dual_focus: bool = False,
+    paced_motion: bool = False,
     starship: bool = False,
     photo_star_count: int = 0,
+    encoder: str = "libx264",
     cancel_event: threading.Event | None = None,
 ) -> dict[str, object]:
     check_cancelled(cancel_event)
@@ -1935,33 +1997,52 @@ def _render_volume_video(
             upload_ms = renderer.upload_scene(volume, stars)
         adapter = renderer.adapter_info if hd or starship else None
         start = time.perf_counter()
-        with VideoWriter(video_path, width, height, path.fps) as video:
+        options = {} if encoder == "libx264" else {"encoder": encoder}
+        # Consume frame N while the GPU renders N+1. Keep one outstanding
+        # frame, maintain ordering and propagate failures before publication.
+        def deliver(index, frame, pose):
+            nonlocal last_luma, max_black_pixels, max_jump
+            check_cancelled(cancel_event)
+            frame = _grade_frame(frame, post_process, focus_xy, pose, dual_focus)
+            video.write_frame(frame)
+            for filename, frame_index in frame_files.items():
+                if index == frame_index:
+                    key_frames[filename] = frame
+            if index == peak and crop_file:
+                if center_peak_crop:
+                    crop = frame[round(0.265 * height):round(0.735 * height),
+                                 round(0.285 * width):round(0.715 * width)]
+                else:
+                    crop = frame[round(0.53 * height):, round(0.57 * width):]
+                key_frames[crop_file] = crop
+            luma = cv2.transform(frame.astype(np.float32), _LUMA_BT709)
+            max_black_pixels = max(max_black_pixels, luma.size - cv2.countNonZero(luma))
+            if last_luma is not None:
+                max_jump = max(max_jump, cv2.mean(cv2.absdiff(luma, last_luma))[0])
+            last_luma = luma
+            return frame
+
+        wait_sec = 0.
+        with VideoWriter(video_path, width, height, path.fps, **options) as video, ThreadPoolExecutor(1) as output:
+            pending = None
             for index, pose in enumerate(path.poses):
                 check_cancelled(cancel_event)
                 frame_start = time.perf_counter()
-                frame = renderer.render_frame(pose, _exposure_config(config, path, index, immersive))
+                frame = renderer.render_frame(pose, _exposure_config(config, path, index, immersive,
+                                                                       paced_motion=paced_motion))
                 frame_times.append(time.perf_counter() - frame_start)
-                frame = _grade_frame(frame, post_process, focus_xy, pose, dual_focus)
-                video.write_frame(frame)
-                if index == 0:
-                    first_frame = frame
-                for filename, frame_index in frame_files.items():
-                    if index == frame_index:
-                        key_frames[filename] = frame
-                if index == peak and crop_file:
-                    if center_peak_crop:
-                        crop = frame[round(0.265 * height):round(0.735 * height),
-                                     round(0.285 * width):round(0.715 * width)]
-                    else:
-                        crop = frame[round(0.53 * height):, round(0.57 * width):]
-                    key_frames[crop_file] = crop
-                luma = cv2.transform(frame.astype(np.float32), _LUMA_BT709)
-                max_black_pixels = max(max_black_pixels, luma.size - cv2.countNonZero(luma))
-                if last_luma is not None:
-                    max_jump = max(max_jump, cv2.mean(cv2.absdiff(luma, last_luma))[0])
-                last_luma = luma
+                if pending is not None:
+                    wait = time.perf_counter()
+                    previous = pending.result()
+                    wait_sec += time.perf_counter() - wait
+                    if index == 1:
+                        first_frame = previous
+                pending = output.submit(deliver, index, frame, pose)
                 if on_progress:
                     on_progress(index + 1, path.num_frames, "render")
+            frame = pending.result()
+            if path.num_frames == 1:
+                first_frame = frame
             check_cancelled(cancel_event)
             if on_progress:
                 on_progress(path.num_frames, path.num_frames, "encode")
@@ -1980,6 +2061,7 @@ def _render_volume_video(
         "max_luma_jump": max_jump,
         "max_black_pixels_per_frame": max_black_pixels,
         "total_render_sec": total_render_sec,
+        "encoder": encoder, "output_wait_sec": wait_sec,
         "resolution": f"{width}x{height}",
         "frames": path.num_frames,
         "fps": path.fps,

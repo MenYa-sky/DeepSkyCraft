@@ -48,6 +48,7 @@ struct Scene {
     previous: mat4x4<f32>,
     following: mat4x4<f32>,
     half_viewport: vec2<f32>,
+    crowding: f32,
 };
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var smooth_sampler: sampler;
@@ -230,13 +231,19 @@ fn shutter(center: vec3<f32>, half_pixels: f32) -> Exposure {
     let travel = (b.xy / b.w - a.xy / a.w) * scene.half_viewport;
     let span = length(travel);
     let speed = span / max(0.00001, t0+t1);
-    if (speed <= 1.5) { return still; }
-    let length_px = min(64.0, span * smoothstep(1.5, 9.0, speed));
+    let volume = scene.volume_steps > 0.0;
+    let threshold = select(0.12, 1.5, volume);
+    if (speed <= threshold) { return still; }
+    // Short exposure on a photographic plate. Reserve long trails for
+    // immersion where the camera actually enters the gas.
+    let length_px = min(select(12.0, 64.0, volume), span * smoothstep(threshold, select(5.5, 9.0, volume), speed));
     // Perspective and near clipping make the two time intervals asymmetric.
     // Move the quad to the actual midpoint, preserving its normalized kernel.
     let shift = (0.5 * (a.xy / a.w + b.xy / b.w) - at.xy / at.w) * (length_px / span);
-    return Exposure(vec3<f32>(travel * (0.5 * length_px / (span * half_pixels)),
-                               max(2.0, ceil(length_px))), shift);
+    // A two-tap kernel can flicker as a compact core crosses pixel centres.
+    // Symmetric groups of four positions for each half-shutter.
+    let taps = select(8.0 * max(1.0, ceil(length_px / 5.)), max(2.0, ceil(length_px)), volume);
+    return Exposure(vec3<f32>(travel * (0.5 * length_px / (span * half_pixels)), taps), shift);
 }
 
 fn exposure_sample(i: u32, count: f32) -> vec2<f32> {
@@ -256,7 +263,15 @@ fn photo_emergence(origin: vec2<f32>, brightness: f32) -> f32 {
     return mix(1.0, visibility, far);
 }
 
-fn billboard(center: vec3<f32>, radius: f32, corner: vec2<f32>, extra: bool) -> Billboard {
+// The circle of confusion grows with inverse distance. Restrict it to
+// stars physically approaching the eye and leave the reference plate intact.
+fn near_blur(depth: f32, home_depth: f32) -> f32 {
+    let approach = max(0., 1. / max(depth, .08) - 1. / max(home_depth, .08));
+    return smoothstep(.45, 2.6, approach) * (1. - smoothstep(.35, .95, depth))
+           * smoothstep(1., 1.2, scene.zoom_factor);
+}
+
+fn billboard(center: vec3<f32>, radius: f32, corner: vec2<f32>, extra: bool, gaussian: bool) -> Billboard {
     let depth = (scene.view_proj * vec4<f32>(center, 1.0)).w;
     if (depth <= scene.near_plane) {
         return Billboard(vec4<f32>(2.0, 2.0, 0.0, 1.0), center, 0.0, vec3<f32>(0.0));
@@ -268,6 +283,27 @@ fn billboard(center: vec3<f32>, radius: f32, corner: vec2<f32>, extra: bool) -> 
     let damped = min(pow(ratio, 0.80), 1.18 * ratio);
     var size = radius * damped * min(1.0, depth / fade_distance);
     var fade = smoothstep(scene.near_plane, fade_distance, depth);
+    if (scene.half_viewport.x > 0.0 && scene.volume_steps == 0.0) {
+        let blur = near_blur(depth, home_depth);
+        let stretch = 1. + blur * select(.32, .85, gaussian);
+        size *= stretch;
+        fade *= (1. - .25 * blur) / (stretch * stretch);
+    }
+    if (gaussian && scene.half_viewport.x > 0.0 && scene.volume_steps == 0.0) {
+        // Approximate pixel integration by adding box-filter variance to
+        // the Gaussian variance. Keep integrated flux, including at a zoom.
+        let r = size * scene.focal_pixels / depth;
+        let motion = shutter(center, r);
+        // A faint unresolved core can cross a pixel even on a slow ramp.
+        // Bring the spatial filter in before the visible shutter trail.
+        let subpixel = 1.0 - smoothstep(1.5, 4.0, r);
+        let width = length(motion.sweep.xy) * r;
+        let q = max(smoothstep(0.0, 1.0, width), subpixel * smoothstep(0.0, .04, width));
+        let filtered = sqrt(r*r + (16.0/12.0)*q);
+        let scale = max(1.0, filtered / max(0.0001, r));
+        size *= scale;
+        fade /= scale * scale;
+    }
     if (extra) {
         let half_pixels = radius * scene.focal_pixels / depth;
         let filtered = clamp(half_pixels, 1.85, 5.5);
@@ -302,8 +338,17 @@ fn stellar_transmission(world: vec3<f32>, uv: vec2<f32>) -> f32 {
     // reduce to the original star coordinates, even at a displacement edge.
     let dust_guess = ray_uv(world, initial.z);
     let body_guess = ray_uv(world, initial.x);
-    let dust_layer = textureSampleLevel(geometry, smooth_sampler, dust_guess, 0.0).zw;
-    let body_layer = textureSampleLevel(geometry, smooth_sampler, body_guess, 0.0).xy;
+    var dust_layer = textureSampleLevel(geometry, smooth_sampler, dust_guess, 0.0).zw;
+    var body_layer = textureSampleLevel(geometry, smooth_sampler, body_guess, 0.0).xy;
+    if (scene.half_viewport.x > 0.0 && scene.volume_steps == 0.0 && scene.zoom_factor > 1.15) {
+        // Damped refinement of the ray/surface intersections at magnification.
+        // Suppress an iteration that would jump across a depth discontinuity.
+        let dust_next = textureSampleLevel(geometry, smooth_sampler, ray_uv(world, dust_layer.x), 0.0).zw;
+        let body_next = textureSampleLevel(geometry, smooth_sampler, ray_uv(world, body_layer.x), 0.0).xy;
+        let amount = .6 * smoothstep(1.15, 2.1, scene.zoom_factor);
+        dust_layer = mix(dust_layer, dust_next, amount * (1. - smoothstep(.025,.15,abs(dust_next.x-dust_layer.x))));
+        body_layer = mix(body_layer, body_next, amount * (1. - smoothstep(.025,.15,abs(body_next.x-body_layer.x))));
+    }
     let dust_uv = ray_uv(world, dust_layer.x);
     let body_uv = ray_uv(world, body_layer.x);
     let dust = textureSampleLevel(underlay, smooth_sampler, dust_uv, 0.0).a;
@@ -389,7 +434,7 @@ fn star_quad(
 ) -> StarVertex {
     let corner = quad_corner(index);
     let photo = origin.x < scene.photo_star_count;
-    let quad = billboard(center, radius, corner, scene.floating_mode > 0.0 && !photo);
+    let quad = billboard(center, radius, corner, scene.floating_mode > 0.0 && !photo, true);
     let source = home_uv(center + vec3<f32>(radius * corner, 0.0));
     var fade = quad.fade * photo_emergence(origin, max(peak.r, max(peak.g, peak.b)));
     if (scene.floating_mode > 0.0 && !photo && origin.y == 0.0 && center.z >= 1.0) {
@@ -402,8 +447,12 @@ fn star_quad(
 
 @fragment
 fn shade_star(star: StarVertex) -> @location(0) vec4<f32> {
+    if (scene.floating_mode == 0.0 && scene.volume_steps == 0.0 && star.world.z >= scene.eye.z) {
+        discard;
+    }
     if (star.sweep.z > 0.0) {
-        let peak = star.peak * exp(aligned_light(star.source_uv));
+        var peak = star.peak;
+        if (scene.volume_steps > 0.0) { peak *= exp(aligned_light(star.source_uv)); }
         var flux = vec3<f32>(0.0);
         var total = 0.0;
         for (var i = 0u; i < u32(star.sweep.z); i++) {
@@ -413,10 +462,15 @@ fn shade_star(star: StarVertex) -> @location(0) vec4<f32> {
             if (r2 <= 1.0) { flux += tap.y * min(peak * exp(-8.0 * r2), vec3<f32>(1.0)); }
             total += tap.y;
         }
+        if (scene.volume_steps == 0.0) {
+            return stellar_light(flux / total, star.source_uv, star.source_z,
+                                 star.fade * stellar_transmission(star.world, home_uv(star.world)),
+                                 star.photo > 0.0, star.world);
+        }
         return vec4<f32>(flux * (star.fade / total) * volume_starlight(star.world, star.source_uv, star.source_z), 0.0);
     }
     let r2 = dot(star.corner, star.corner);
-    if (r2 > 1.0 || (scene.floating_mode == 0.0 && scene.volume_steps == 0.0 && star.world.z >= scene.eye.z)) {
+    if (r2 > 1.0) {
         discard;
     }
     let uv = home_uv(star.world);
@@ -435,6 +489,7 @@ struct SpriteVertex {
     @location(6) @interpolate(flat) sweep: vec3<f32>,
     @location(7) @interpolate(flat) tint: vec3<f32>,
     @location(8) @interpolate(flat) rect: vec4<f32>,
+    @location(9) @interpolate(flat) footprint: f32,
 };
 
 @vertex
@@ -447,13 +502,34 @@ fn sprite_quad(
     @location(4) tint: vec3<f32>,
 ) -> SpriteVertex {
     let corner = quad_corner(index);
-    let quad = billboard(center, radius, corner, false);
+    let quad = billboard(center, radius, corner, false, false);
     let uv = mix(rect.xy, rect.zw, 0.5 + 0.5 * corner * vec2<f32>(1.0, -1.0));
     let source = home_uv(center + vec3<f32>(radius * corner, 0.0));
-    let fade = quad.fade * photo_emergence(origin.xy, origin.z);
+    var fade = quad.fade * photo_emergence(origin.xy, origin.z);
     let coord = select(uv, corner * (1.0 + abs(quad.sweep.xy)), quad.sweep.z > 0.0);
+    let half_px = length(quad.world - center) * 0.70710678 * scene.focal_pixels / max(quad.clip.w, .001);
+    let distance_px = length(quad.sweep.xy) * half_px;
+    let coverage = smoothstep(0.0, .06, distance_px);
+    var footprint = .289 * coverage / max(half_px, .5);
+    if (scene.volume_steps > 0.0) {
+        footprint = 0.;
+    } else if (scene.half_viewport.x > 0.) {
+        // Only small, dim photographic cores lose contrast in a crowded
+        // moving exposure. Protect halos, saturated stars and long trails.
+        let faint = 1. - smoothstep(.18, .66, origin.z);
+        let compact = 1. - smoothstep(8., 22., half_px);
+        let motion = smoothstep(.02, .68, distance_px) * (1.-smoothstep(2.3, 3.6, distance_px));
+        let field = compact * scene.crowding;
+        // Slightly wider pixel integration for unresolved neighbours. This
+        // acts on the measured sprite only, without blurring the gas layer.
+        footprint *= 1. + .72 * field * smoothstep(.04, .32, distance_px);
+        let dim = 1. - smoothstep(.10, .26, origin.z);
+        fade *= 1. + (.07 + .15*field*dim) * faint * compact * motion;
+        let blur = near_blur(quad.clip.w, scene.home_z - center.z);
+        footprint = max(footprint, .85 * blur / max(half_px, 1.));
+    }
     return SpriteVertex(quad.clip, coord, quad.world, source, center.z, fade,
-                        select(0.0, 1.0, origin.x < scene.photo_star_count), quad.sweep, tint, rect);
+                        select(0.0, 1.0, origin.x < scene.photo_star_count), quad.sweep, tint, rect, footprint);
 }
 
 fn measured_psf(texel: vec4<f32>, compensation: vec3<f32>, tint: vec3<f32>, blend: f32) -> vec3<f32> {
@@ -469,13 +545,21 @@ fn shade_sprite(star: SpriteVertex) -> @location(0) vec4<f32> {
     if (star.sweep.z > 0.0 || blend > 0.0) {
         // Average incident flux over the whole exposure, including time
         // outside the tile. Evaluate the gas column once at mid-exposure.
-        let compensation = exp(aligned_light(star.source_uv));
+        var compensation = vec3<f32>(1.0);
+        if (scene.volume_steps > 0.0) { compensation = exp(aligned_light(star.source_uv)); }
         var flux = vec3<f32>(0.0);
         var total = 0.0;
         if (star.sweep.z > 0.0) {
             for (var i = 0u; i < u32(star.sweep.z); i++) {
                 let tap = exposure_sample(i, star.sweep.z);
-                let pos = star.atlas_uv - tap.x * star.sweep.xy;
+                // Interleave four subpixel locations along the exposure. All
+                // taps remain in the owning cutout, including diffraction rays.
+                let sub = array<vec2<f32>, 4>(vec2<f32>(-1.,-1.), vec2<f32>(1.,1.),
+                                               vec2<f32>(1.,-1.), vec2<f32>(-1.,1.));
+                // Mirror the second half of the quadrature. A fixed ordering
+                // correlates the subpixel offset with the direction of travel.
+                let j = min(i, u32(star.sweep.z) - 1u - i);
+                let pos = star.atlas_uv - tap.x * star.sweep.xy + sub[j%4u] * star.footprint;
                 if (all(abs(pos) <= vec2<f32>(1.0))) {
                     let uv = mix(star.rect.xy, star.rect.zw, 0.5 + 0.5 * pos * vec2<f32>(1.0, -1.0));
                     let texel = textureSampleLevel(sprite_atlas, smooth_sampler, uv, 0.0);
@@ -489,6 +573,11 @@ fn shade_sprite(star: SpriteVertex) -> @location(0) vec4<f32> {
             total = 1.0;
         }
         if (all(flux == vec3<f32>(0.0))) { discard; }
+        if (scene.volume_steps == 0.0) {
+            return stellar_light(flux / total, star.source_uv, star.source_z,
+                                 star.fade * stellar_transmission(star.world, home_uv(star.world)),
+                                 star.photo > 0.0, star.world);
+        }
         return vec4<f32>(flux * (star.fade / total) * volume_starlight(star.world, star.source_uv, star.source_z), 0.0);
     }
     let pixels = textureSampleLevel(sprite_atlas, smooth_sampler, star.atlas_uv, 0.0).rgb;
@@ -532,6 +621,15 @@ fn resolve(pixel: Fullscreen) -> @location(0) vec4<f32> {
         light = mix(edge, light, smoothstep(0.0, 0.035, sample.a));
     }
     var strength = scene.closeup_sharpen * smoothstep(1.05, 2.20, scene.zoom_factor);
+    let photographic = scene.half_viewport.x > 0.0 && scene.volume_steps == 0.0;
+    if (photographic) {
+        // Recover midtone dust detail at magnification using the original
+        // photographic neighbourhood. Bound the boost near bright cores.
+        let tone = dot(1.0 - exp(-light), LUMA);
+        let band = smoothstep(.06, .24, tone) * (1.0 - smoothstep(.50, .82, tone));
+        let magnification = scene.zoom_factor * scene.relative_focal_length;
+        strength += .24 * band * smoothstep(1.12, 2.25, magnification);
+    }
     if (scene.floating_mode > 0.0) {
         // Recover local photographic contrast at the greater dive magnification.
         strength += 0.42 * smoothstep(1.30, 2.15, scene.zoom_factor);
@@ -542,10 +640,52 @@ fn resolve(pixel: Fullscreen) -> @location(0) vec4<f32> {
         let coord = vec2<i32>(pixel.clip.xy);
         let dx = vec2<i32>(select(2, 4, scene.floating_mode > 0.0), 0);
         let dy = dx.yx;
-        let blur = 0.25 * (neighbor_luma(coord-dx, center) + neighbor_luma(coord+dx, center)
-                         + neighbor_luma(coord-dy, center) + neighbor_luma(coord+dy, center));
-        let gain = clamp((center - blur) / max(0.03, center), -0.12, 0.12);
+        let neighbors = vec4<f32>(neighbor_luma(coord-dx, center), neighbor_luma(coord+dx, center),
+                                  neighbor_luma(coord-dy, center), neighbor_luma(coord+dy, center));
+        var residual = center - dot(neighbors, vec4<f32>(.25));
+        if (photographic) {
+            // Reject distant bright cores across a dust edge. Enhance detail
+            // in the optical layer only, before adding the stellar image.
+            let delta = vec4<f32>(center) - neighbors;
+            let ratio = delta / (.035 + .32 * center);
+            let weights = vec4<f32>(1.) / (vec4<f32>(1.) + ratio * ratio);
+            residual = dot(delta, weights) / max(1., dot(weights, vec4<f32>(1.)));
+            // Recover broader strands from the optical image alone. Require
+            // support on each side of the feature to avoid bright rims.
+            let band = smoothstep(1.4, 2.5, scene.zoom_factor * scene.relative_focal_length);
+            if (band > 0. && sample.a > .25) {
+                let far = vec4<f32>(neighbor_luma(coord-2*dx, center), neighbor_luma(coord+2*dx, center),
+                                    neighbor_luma(coord-2*dy, center), neighbor_luma(coord+2*dy, center));
+                let wide = vec4<f32>(center) - far;
+                let support = vec4<f32>(1.) - smoothstep(vec4<f32>(.01+.08*center),
+                                                         vec4<f32>(.04+.35*center), abs(wide));
+                residual += .32 * band * dot(wide, support) * .25;
+            }
+        }
+        let gain = clamp(residual / max(0.03, center), -0.12, 0.12);
         light *= 1.0 + 1.5 * strength * mask * gain;
+    }
+    if (photographic && scene.crowding > .5 && sample.a > .25) {
+        // A moving pinprick also crosses high-frequency texture in the gas.
+        // Sample its local background over a short symmetric shutter. The
+        // reference plane is sufficient here because the kernel is bounded.
+        let ray = scene.inverse_view_proj * vec4<f32>(pixel.ndc, .5, 1.);
+        let p = vec4<f32>(displaced(ray_uv(ray.xyz / ray.w, 0.), 0.), 1.);
+        let a = scene.previous * p;
+        let b = scene.following * p;
+        let step = (b.xy / max(.01,b.w) - a.xy / max(.01,a.w)) * .5;
+        let speed = length(step * scene.half_viewport);
+        let amount = smoothstep(1., 5., speed) * smoothstep(.5, .92, scene.crowding);
+        if (amount > 0.) {
+            let size = vec2<i32>(textureDimensions(optical_image));
+            let delta = step * vec2<f32>(.5, -.5) * min(.21, 1.8 / speed);
+            let pos = pixel.clip.xy / vec2<f32>(size);
+            let plus = textureSampleLevel(optical_image, smooth_sampler, pos+delta, 0.);
+            let minus = textureSampleLevel(optical_image, smooth_sampler, pos-delta, 0.);
+            let local = (plus.rgb + minus.rgb) / max(.05, plus.a + minus.a);
+            let limit = .012 + .08 * light;
+            light += .54 * amount * clamp(local-light, -limit, limit);
+        }
     }
     let stars = textureLoad(stellar_image, vec2<i32>(pixel.clip.xy), 0).rgb;
     let headroom = clamp(exp(-max(vec3<f32>(0.0), light)) * (1.0 - stars), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -904,6 +1044,8 @@ class WgpuHdCloudRenderer:
         for resource in self._scene_resources:
             resource.destroy()
         self._scene_resources = resources
+        # Use the same crowding estimate in the proxy preview and the master.
+        self._crowding = min(1., (stars.count if stars is not None else 0) / (20000 * cloud.aspect))
         self._underlay = underlay
         self._drift_group = drift_group
         self._volume_steps = 0 if grid is None else grid.voxels.shape[0]
@@ -970,13 +1112,13 @@ class WgpuHdCloudRenderer:
         proj = perspective(pose.fov_y_deg, config.width / config.height, pose.near, pose.far, z_zero_to_one=True)
         transform = proj @ view
         shutter = bytes(144)
-        if self._immersive and config.shutter_poses is not None:
+        if config.shutter_poses is not None and (self._immersive or not self._drift_samples):
             def projection(q: CameraPose) -> bytes:
                 matrix = perspective(q.fov_y_deg, config.width / config.height, q.near, q.far, z_zero_to_one=True)
                 return (matrix @ look_at(q.eye, q.target, q.up)).T.tobytes()
 
             shutter = (b"".join(projection(q) for q in config.shutter_poses)
-                       + struct.pack("<4f", config.width / 2, config.height / 2, 0., 0.))
+                       + struct.pack("<4f", config.width / 2, config.height / 2, self._crowding, 0.))
         queue = self._device.queue
         queue.write_buffer(
             self._uniform, 0, transform.T.tobytes() + np.linalg.inv(transform).T.tobytes() +
