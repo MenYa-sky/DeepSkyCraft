@@ -13,6 +13,7 @@ from threading import Event, current_thread, main_thread
 
 from .batch_queue import run_batch_projects
 from .camera_paths import CAMERA_TEMPLATES, CLOUD_CAMERAS, DESKTOP_CAMERAS
+from .motion import MOTION_PROFILES
 from .pipeline import CameraExportConfig, VolumeSceneConfig, export_scene_video, prepare_volume_scene
 from .presets import TARGET_TYPES
 from .stereo_export import StereoExportConfig, export_anaglyph, export_stereo_sbs, export_wiggle_gif
@@ -89,6 +90,8 @@ def _camera_config(args):
     return CameraExportConfig(
         args.camera, args.dolly, orbit, args.focus, args.duration, args.fps, args.width, args.out_dir,
         focus_b_xy=args.focus_b, aspect_preset=args.aspect, also_export_1080p=getattr(args, "also_1080p", False),
+        motion_profile=args.motion_profile,
+        speed_curve=tuple(getattr(args, "speed_curve", None) or ()),
     )
 
 
@@ -105,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
             mode for mode in CAMERA_TEMPLATES if mode not in DESKTOP_CAMERAS
         )
         command.add_argument("--camera", choices=(*templates, "cinematic", "interstellar"), default="elliptical")
+        command.add_argument("--motion-profile", choices=MOTION_PROFILES, default="auto")
+        command.add_argument("--speed-curve", type=float, nargs=9, help="Nine relative speeds from 0 to 3")
         command.add_argument("--dolly", type=float, default=0.46)
         command.add_argument("--orbit-deg", type=float, help="Default 14°, 27° for cloud_reveal and cloud_immersion, 360° for turntable, "
                             "15–60° for starship_voyage (default 45° for galaxies, 32° otherwise)")

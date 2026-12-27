@@ -6,8 +6,9 @@ import pytest
 
 from deepskycraft.astro_catalog import MatchEvidence
 from deepskycraft.contracts import StarField, default_camera_z
+from deepskycraft.motion import stabilize_estimates
 from deepskycraft.pipeline import (
-    VolumeSceneConfig, catalog_mask, prepare_volume_scene, render_auxiliary_view,
+    VolumeSceneConfig, _paced_scene, catalog_mask, prepare_volume_scene, render_auxiliary_view,
 )
 
 
@@ -31,6 +32,19 @@ def sky(tmp_path):
     return replace(cfg, use_gaia=True, catalog_mode='deep'), scene
 
 
+def test_stabilization_leaves_measured_and_home_rays_intact(sky):
+    cfg, scene = sky
+    paced = _paced_scene(scene)
+    assert _paced_scene(scene) is paced
+    assert paced.stars.positions[1, 2] < scene.stars.positions[1, 2]
+    np.testing.assert_array_equal(paced.stars.positions[[0, 2]], scene.stars.positions[[0, 2]])
+    def rays(stars):
+        depth = default_camera_z() - stars.positions[:, 2:]
+        return np.column_stack((stars.positions[:, :2], stars.radii)) / depth
+    np.testing.assert_allclose(rays(scene.stars), rays(paced.stars), atol=1e-6)
+    assert stabilize_estimates(scene.stars, default_camera_z()).source_codes is scene.stars.source_codes
+
+
 def test_selection_controls_both_overlay_and_hits(sky):
     cfg, scene = sky
     for key, ids in [('all', [0, 1, 2]), ('catalog', [0, 2]), ('high', [0]), ('estimated', [1]),
@@ -50,7 +64,7 @@ def test_named_presets_and_existing_offline_preference(sky, tmp_path):
     from deepskycraft.pipeline import CameraExportConfig
     cfg, _ = sky
     base = ProjectState(replace(cfg, catalog_mode="fast"), CameraExportConfig())
-    updated = ProjectState(cfg, CameraExportConfig(camera_mode="push_in"))
+    updated = ProjectState(cfg, CameraExportConfig(camera_mode="galactic_pan", motion_profile="cruise"))
     presets = UserPresets(tmp_path/"named.json")
     presets.save("reconstruction", "night", updated)
     presets.save("camera", "glide", updated)
@@ -59,10 +73,10 @@ def test_named_presets_and_existing_offline_preference(sky, tmp_path):
     assert camera.camera_config == updated.camera_config and camera.scene_config == base.scene_config
     old = json.loads(presets.path.read_text(encoding="utf8"))
     row = old["reconstruction"]["night"]
-    del row["scene"]["catalog_mode"]
+    del row["scene"]["catalog_mode"], row["camera"]["motion_profile"]
     presets.path.write_text(json.dumps(old), encoding="utf8")
     restored = presets.apply("reconstruction", "night", base)
-    assert restored.scene_config.catalog_mode == "fast"
+    assert restored.scene_config.catalog_mode == "fast" and restored.camera_config.motion_profile == "auto"
 
 
 def test_workbench_pick_never_sets_focus(sky, tmp_path, monkeypatch):

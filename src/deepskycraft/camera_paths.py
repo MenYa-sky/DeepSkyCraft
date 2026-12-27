@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 from scipy.interpolate import BPoly
 
-from .contracts import CameraPath, CameraPose, default_camera_z, look_at
+from .contracts import CameraPath, CameraPose, StarField, default_camera_z, look_at
+from .motion import ADVANCED_CAMERAS, MOTION_PROFILES, NEW_CAMERAS, motion_times, paced, warp_time
 from .cloud_drift import DRIFT_Z
 from .reveal_path import plan_reveal
 from .multiplane_nebula import _LAYER_DEPTHS, _RELIEF_AMPLITUDES
@@ -19,7 +20,7 @@ REVEAL_CAMERAS = ("cloud_reveal", "cloud_immersion")
 CLOUD_CAMERAS = ("cloud_drift", "cloud_volume", *REVEAL_CAMERAS)
 CAMERA_TEMPLATES = (
     "elliptical", "push_in", "s_glide", "dual_focus", "breathe", "multi_focus", "turntable", "starship_voyage",
-    *CLOUD_CAMERAS,
+    *CLOUD_CAMERAS, *NEW_CAMERAS,
 )
 DESKTOP_CAMERAS = ("starship_voyage", *CLOUD_CAMERAS)
 STARSHIP_ORBIT_RANGE = (15, 60)
@@ -50,7 +51,8 @@ def pose_stays_within_frustum(
 
 def _poses_within_frustum(
     poses: list[CameraPose], aspect: float, bounds_min, bounds_max, margin: float, ray_aligned_home_z: float | None,
-    *, clip_front: bool = False,
+    *, clip_front: bool = False, subject: tuple[float, float, float] | None = None,
+    subject_limit: float = 1.,
 ) -> bool:
     # Keep the geometry in float64 when a candidate is close to the margin.
     eyes = np.asarray([pose.eye for pose in poses], dtype=np.float64)
@@ -64,6 +66,13 @@ def _poses_within_frustum(
     right /= right_length
     up = np.cross(right, forward)
     lens = np.array([default_camera_z(pose.fov_y_deg) for pose in poses])
+    if subject is not None:
+        ray = np.asarray(subject) - eyes
+        depth = np.sum(ray * forward, axis=1) * subject_limit
+        if (np.any(depth <= 0.) or
+                np.any(abs(np.sum(ray * right, axis=1))*lens > depth*aspect + 1e-9) or
+                np.any(abs(np.sum(ray * up, axis=1))*lens > depth + 1e-9)):
+            return False
     offsets = _CORNER_SIGNS * (aspect, 1.0) / lens[:, None, None]
     rays = forward[:, None] + offsets[:, :, :1] * right[:, None] + offsets[:, :, 1:] * up[:, None]
     z_planes = np.broadcast_to((bounds_min[2], bounds_max[2]), (len(poses), 2)).copy().astype(np.float64)
@@ -136,8 +145,16 @@ def build_camera_template(
     sweep_deg: float | None = None,
     pullback_scale: float | None = None,
     framing_scale: float = 1.0,
+    motion_profile: str = "auto",
+    speed_curve: tuple[float, ...] = (),
+    stars: StarField | None = None,
+    flow_edges: tuple[bool, bool] = (False, False),
+    shot_axis: tuple[float, float] = (1., 0.),
+    pivot_depth: float = 0.,
 ) -> CameraPath:
-    """Build a camera template, with a viewport-safe closed loop for cinematic moves."""
+    """Build a camera template, preserving legacy timing unless explicitly paced."""
+    if motion_profile not in MOTION_PROFILES:
+        raise ValueError("Unknown motion profile")
     if template == "cinematic":
         template = "elliptical"
     if template not in CAMERA_TEMPLATES:
@@ -171,9 +188,9 @@ def build_camera_template(
             pullback_scale=1.08 - dolly_fraction if pullback_scale is None else pullback_scale,
         )
         return _crop_camera_path(path, framing_scale)
-    if template == "multi_focus":
+    if template in ("multi_focus", "galactic_pan"):
         focus_points = resolve_focus_points(focus_points, focus_xy, focus_b_xy, aspect)
-        if len(focus_points) == 2:
+        if len(focus_points) == 2 and template == "multi_focus":
             # Keep the established A/B pacing for two-stop cruises.
             template = "dual_focus"
             focus_xy, focus_b_xy = focus_points
@@ -183,7 +200,8 @@ def build_camera_template(
         focus_xy=focus_xy, focus_b_xy=focus_b_xy, roll_deg=roll_deg, bounds_min=bounds_min,
         bounds_max=bounds_max, margin=margin, ray_aligned_bounds=ray_aligned_bounds,
         photo_aspect=photo_aspect, framing_scale=framing_scale, focus_points=focus_points,
-        focus_aspect=focus_aspect, focus_arc_bows=focus_arc_bows,
+        focus_aspect=focus_aspect, focus_arc_bows=focus_arc_bows, motion_profile=motion_profile, stars=stars,
+        shot_axis=shot_axis, focus_z=pivot_depth, speed_curve=speed_curve, flow_edges=flow_edges,
     )
 
 
@@ -284,6 +302,10 @@ def _build_safe_path(
     focus_z: float = 0.0, focus_points: tuple[tuple[float, float], ...] = (),
     focus_aspect: float | None = None,
     focus_arc_bows: tuple[float, ...] = (),
+    motion_profile: str = "auto", stars: StarField | None = None,
+    speed_curve: tuple[float, ...] = (),
+    flow_edges: tuple[bool, bool] = (False, False),
+    shot_axis: tuple[float, float] = (1., 0.),
 ) -> CameraPath:
     camera_z = default_camera_z(fov_y_deg)
     home_fov = fov_y_deg if framing_scale == 1.0 else _framing_fov(camera_z, framing_scale)
@@ -332,9 +354,12 @@ def _build_safe_path(
         extent_x = extent * max(aspect * framing_scale, photo_aspect)
         photo_bounds = ((-extent_x, -extent, bounds_min[2]), (extent_x, extent, bounds_max[2]))
 
-    def is_safe(poses: list[CameraPose]) -> bool:
+    subject_limit = 1.
+
+    def is_safe(poses: list[CameraPose], *, subject=None) -> bool:
         return _poses_within_frustum(
             poses, aspect, bounds_min, bounds_max, margin, camera_z if ray_aligned_bounds else None,
+            subject=subject, subject_limit=subject_limit,
         ) and (photo_bounds is None or _poses_within_frustum(poses, aspect, *photo_bounds, 0.0, camera_z))
 
     if not is_safe([home]):
@@ -342,6 +367,8 @@ def _build_safe_path(
 
     # Preserve stand-off from the front slice even at the strongest push-in.
     depth = min(dolly_fraction, 0.28) if template == "breathe" else dolly_fraction
+    if template == "deep_drift":
+        depth = .34 * dolly_fraction
     travel_z = min(camera_z * depth, 0.9 * (camera_z - bounds_max[2]))
     isolated = template == "isolated_orbit"
     if isolated:
@@ -350,24 +377,149 @@ def _build_safe_path(
     yaw, pitch, roll = map(math.radians, (orbit_x_deg, orbit_y_deg, roll_deg))
     if isolated and not (math.isfinite(focus_z) and focus_z < camera_z):
         raise ValueError("orbit focus must lie in front of the home camera")
-    last = num_frames - 1
+    if template in ADVANCED_CAMERAS:
+        if len(shot_axis) != 2 or not math.isfinite(norm := math.hypot(*shot_axis)) or norm < 1e-8:
+            raise ValueError("Expected a nonzero finite image axis")
+        if not math.isfinite(focus_z):
+            raise ValueError("Expected finite pivot depth")
+        axis_x, axis_y = (float(v)/norm for v in shot_axis)
+        # Both shots pivot around the selected photographic ray. Restrict the
+        # pivot to the reconstructed relief, safely beyond the closest eye.
+        focus_z = min(.30*camera_z, max(-.30*camera_z, focus_z))
+        extent = focus_aspect or photo_aspect or aspect
+    reframe = 0.
+    subject = None
+    if template == "orbit_reveal":
+        # Measure off-centering in the output crop. Keep the original orbit
+        # around central subjects, and avoid adding zoom to a stationary shot.
+        offset = max(abs(focus_xy[0])/aspect, abs(focus_xy[1])) / framing_scale
+        reframe = _ease_between(offset, .28, .62) * _ease_between(depth, 0., .32)
+        if reframe and offset <= 1.:
+            k = 1. - focus_z / camera_z
+            subject = (k * focus_xy[0], k * focus_xy[1], focus_z)
+            # Reserve 2% on each side, or half the opening margin if tighter.
+            subject_limit = max(.96, .5*(1.+offset))
     arc = None
-    if template in ("dual_focus", "multi_focus"):
+    if template in ("dual_focus", "multi_focus", "galactic_pan"):
         arc = _focus_arc(focus_points, focus_aspect if focus_aspect is not None else photo_aspect or aspect,
                          focus_arc_bows)
-    phases = []
-    for i in range(1, last):
-        t = i / last
-        if arc is not None:
-            phases.append(_focus_cruise_phase(t, arc, len(focus_points)))
-        else:
-            phases.append(_template_phase(template, t, focus_xy))
+    if template == "galactic_pan":
+        # If two close stops lie on the same side of the image, pulling back
+        # too soon can frame the second one before the first. Finish more of
+        # the approach up front only when the opening leg needs that room.
+        first = focus_points[0]
+        span = math.dist(first, focus_points[1]) / max(math.hypot(*first), 1e-6)
+        close_pair = 1. - _ease_between(span, .25, .5)
 
-    def candidate(scale: float, *, narrower_lens: bool = False, full_pitch: bool = False,
+    def phase(t):
+        if template == "nebula_canyon":
+            # Follow the tangent of the local light/dust boundary, bank
+            # into the darker side and climb out of the second bend.
+            travel = .61*_ease_between(t, 0., .58) + .39*t - .14*_ease_between(t, .74, 1.)
+            across = .30 * math.sin(math.pi*(t-.56))
+            bend = math.sin(2.*math.pi*t)
+            # Truck the eye across the wall while holding the gaze nearer
+            # the chosen lane. Near dust then crosses the distant glow
+            # instead of the whole cloud simply sliding across the frame.
+            inward = .075 + .085*bend
+            aim = (focus_xy[0]+inward*axis_x-across*axis_y,
+                   focus_xy[1]+inward*axis_y+across*axis_x)
+            sweep = .51 - .19*math.cos(2.*math.pi*t)
+            return (travel, aim, .83*bend*axis_x-sweep*axis_y,
+                    .83*bend*axis_y+sweep*axis_x, -.68*math.cos(2.*math.pi*t))
+        if template == "starfield_return":
+            # Turn at close range and pull away on a different sightline.
+            # Stop before reaching home to keep an open, wide final view.
+            turn = _ease_between(t, .14, .83)
+            travel = .90*_ease_between(t, 0., .48) + .10*t - .82*_ease_between(t, .48, 1.)
+            angle = math.pi*(.08+.91*turn)
+            along, across = .88*math.cos(angle), .58*math.sin(angle)
+            aim = (focus_xy[0]-.18*axis_y*turn, focus_xy[1]+.18*axis_x*turn)
+            return (travel, aim, along*axis_x-across*axis_y,
+                    along*axis_y+across*axis_x, math.sin(2.*angle))
+        if template == "orbit_reveal":
+            # Start on the shadow side. Follow an elevated arc around the
+            # actual relief, revealing the selected point as the frame settles.
+            travel = .72*_ease_between(t, 0., .49) + .28*t
+            turn = _ease_between(t, .12, 1.)
+            angle = math.pi*(.06 + .86*turn)
+            lead = (.28 - .18*reframe)*(1.-turn)
+            aim = (focus_xy[0] + lead*axis_x, focus_xy[1] + lead*axis_y)
+            along, across = .90*math.cos(angle), .50*math.sin(angle)
+            return (travel, aim, along*axis_x - across*axis_y,
+                    along*axis_y + across*axis_x, -.72*math.sin(2.*angle))
+        if template == "galaxy_flyby":
+            # Start at the full photograph, skim the disc along its projected
+            # major axis, cross the core, and coast back out on the far wing.
+            travel = .78*_ease_between(t, 0., .42) + .22*t - .18*_ease_between(t, .70, 1.)
+            along = -math.cos(math.pi*max(0., (t-.12)/.88))
+            span = min(.62, .37*extent)
+            offset = .11*math.sin(math.pi*along)
+            aim = (focus_xy[0] + span*along*axis_x - offset*axis_y,
+                   focus_xy[1] + span*along*axis_y + offset*axis_x)
+            side = .32*(1.-along*along)
+            return (travel, aim, .63*along*axis_x - side*axis_y,
+                    .63*along*axis_y + side*axis_x, -.66*along)
+        if template == "galactic_pan":
+            # Allow time to establish the first framing, then glide through
+            # every waypoint with no mandatory stop. The spline is shared
+            # with the draggable route in the editor.
+            u = max(0., (t - .20) / .80)
+            distance = u*u*(2-u)
+            travel = (.68+.25*close_pair)*_ease_between(t, 0., .32) + (.32-.25*close_pair)*t
+            return (travel, arc(distance*(len(focus_points)-1)), -.16*math.cos(math.pi*distance),
+                    .20*math.sin(math.pi*distance), -.24*math.sin(math.tau*distance))
+        if template == "elliptical" and motion_profile != "auto":
+            # One continuous turn at each end. The legacy dwell has an
+            # independent lateral oscillation which would be sped up by retiming.
+            travel = _ease_between(min(t, 1. - t), 0., .29)
+            a = math.tau*t
+            angle = a + .18*math.sin(2*a)
+            return travel, focus_xy, -math.sin(angle), -math.cos(angle), 1.
+        if arc is not None:
+            return _focus_cruise_phase(t, arc, len(focus_points))
+        return _template_phase(template, t, focus_xy)
+
+    def plan(times):
+        # Re-evaluate the actual geometry at the chosen times, then verify
+        # every output pose, including the final frame of one-way shots.
+        phases = [phase(t) for t in times]
+        poses = fit(lambda *args, **kwargs: candidate(phases, *args, **kwargs))
+        # A crop can be covered by the photograph but lose a selected point
+        # near its edge. Only constrain subjects visible in the opening frame.
+        if not poses or subject is None or is_safe(poses, subject=subject):
+            return poses
+        # Blend the whole arc toward a dolly along the subject's original
+        # ray. A single blend factor avoids per-frame jumps at the border.
+        straight = []
+        x, y = focus_xy
+        for travel, *_ in phases:
+            dz = travel * travel_z
+            xy = (x * dz/camera_z, y * dz/camera_z)
+            straight.append(CameraPose((*xy, camera_z-dz), (*xy, 0.), fov_y_deg=home_fov))
+
+        def blend(s):
+            def mix(a, b):
+                return tuple(x + s*(y-x) for x, y in zip(a, b))
+
+            return [CameraPose(mix(a.eye, b.eye), mix(a.target, b.target), mix(a.up, b.up),
+                               home_fov + s*(b.fov_y_deg-home_fov))
+                    for a, b in zip(straight, poses)]
+
+        return largest_safe_path(blend, subject=subject)
+
+    def candidate(phases, scale: float, *, narrower_lens: bool = False, full_pitch: bool = False,
                   lens_reduction: float = 0.14) -> list[CameraPose]:
-        poses = [home]
+        poses = []
         for travel, aim_xy, arc_x, arc_y, bank in phases:
+            if travel == 0.:
+                poses.append(home)
+                continue
             lateral = travel * scale
+            if template == "galactic_pan":
+                # Build framing clearance before moving sideways. This avoids
+                # forcing a tight lens for the whole shot just to cover the start.
+                lateral *= travel
             if isolated:
                 # Rotate the whole home camera about the actual relief point. Scaling
                 # the eye-to-pivot vector preserves its off-axis screen position.
@@ -391,6 +543,13 @@ def _build_safe_path(
                 target = tuple(e - dz * f for e, f in zip(eye, forward))
                 poses.append(CameraPose(eye, target, up=up, fov_y_deg=fov))
                 continue
+            swing = lateral
+            if reframe:
+                # Earn room before swinging across the edge. If the frame
+                # is still tight, give up some centering before losing orbit.
+                swing += reframe * min(travel-lateral, .5*lateral)
+                swing *= 1. - .6*reframe*(1.-travel)
+                lateral *= 1. - .16*reframe*(1.-travel)
             focus_x, focus_y = (coordinate * lateral for coordinate in aim_xy)
             # At closest approach, follow the photographed line of sight to the
             # focus so its filaments stay aligned through the volume depth.
@@ -400,50 +559,80 @@ def _build_safe_path(
             if narrower_lens:
                 # Reserve room for the sweep at the rear of deep scenes.
                 fov = _framing_fov(camera_z, framing_scale * (1.0 - lens_reduction * travel))
+            pivot = focus_z * lateral if template in ADVANCED_CAMERAS else 0.
+            tilt = yaw if template in ADVANCED_CAMERAS else pitch
+            az = math.atan2(-focus_x, camera_z) * (1.-reframe*travel) + yaw*swing*arc_x
+            el = math.atan2(-focus_y, home_xz) * (1.-reframe*travel) + tilt*swing*arc_y
+            radius = home_radius * (1.0 - (travel_z * travel + pivot) / camera_z)
+            if reframe:
+                # Move the eye across with the aim. Hold the intended axial
+                # distance through the arc so tilt does not pump the zoom.
+                axial = camera_z - travel_z*travel - pivot
+                radius += reframe * (axial / max(.5, math.cos(az)*math.cos(el)) - radius)
             pose = _volume_orbit_pose(
-                home_radius * (1.0 - travel_z / camera_z * travel),
-                math.atan2(-focus_x, camera_z) + yaw * lateral * arc_x,
-                math.atan2(-focus_y, home_xz) + pitch * lateral * arc_y,
-                roll * lateral * bank, fov,
-                focus_xy=(focus_x, focus_y),
+                radius, az, el, roll * lateral * bank, fov,
+                focus_xy=(focus_x*(1.-pivot/camera_z), focus_y*(1.-pivot/camera_z)),
             )
+            if pivot:
+                pose = replace(pose, eye=(*pose.eye[:2], pose.eye[2]+pivot), target=(*pose.target[:2], pivot))
             poses.append(pose)
-        poses.append(home)
         return poses
 
-    poses = candidate(1.0)
-    if is_safe(poses):
-        return CameraPath(poses, fps)
-    poses = candidate(1.0, narrower_lens=True)
-    if is_safe(poses):
-        return CameraPath(poses, fps)
-
-    def largest_safe_path(make_poses):
+    def largest_safe_path(make_poses, *, subject=None):
         safe_poses = make_poses(0.0)
-        if not is_safe(safe_poses):
+        if not is_safe(safe_poses, subject=subject):
             return None
         low, high = 0.0, 1.0
         for _ in range(24):
             scale = (low + high) / 2.0
             trial = make_poses(scale)
-            if is_safe(trial):
+            if is_safe(trial, subject=subject):
                 low, safe_poses = scale, trial
             else:
                 high = scale
         return safe_poses
 
-    if arc is not None and focus_arc_bows:
-        # Preserve the drawn aim points. Find one smooth lens envelope for the
-        # entire cruise before resorting to XY limiting at unreachable edges.
-        poses = largest_safe_path(lambda scale: candidate(
-            1.0, narrower_lens=True, lens_reduction=0.99 - 0.85 * scale,
-        ))
-        if poses is not None:
-            return CameraPath(poses, fps)
-    # Preserve the pitch arc when only the horizontal sweep needs limiting.
-    full_pitch = isolated and is_safe(candidate(0.0, narrower_lens=True, full_pitch=True))
-    poses = largest_safe_path(lambda scale: candidate(scale, narrower_lens=True, full_pitch=full_pitch))
-    return CameraPath(poses or [home] * num_frames, fps)
+    def fit(make):
+        poses = make(1.0)
+        if is_safe(poses):
+            return poses
+        poses = make(1.0, narrower_lens=True)
+        if is_safe(poses):
+            return poses
+        if reframe:
+            # One lens envelope for the entire shot. Spend only the zoom
+            # needed for full travel, then reduce aim if we hit the cap.
+            extra = .33 * reframe
+
+            def framed(scale):
+                return make(scale, narrower_lens=True, lens_reduction=.14 + extra)
+
+            if is_safe(framed(1.)):
+                return largest_safe_path(lambda s: make(
+                    1., narrower_lens=True, lens_reduction=.14 + extra*(1.-s),
+                ))
+            return largest_safe_path(framed)
+        if arc is not None and focus_arc_bows:
+            # Preserve the drawn aim points with a single lens envelope.
+            poses = largest_safe_path(lambda scale: make(
+                1.0, narrower_lens=True, lens_reduction=0.99 - 0.85 * scale,
+            ))
+            if poses is not None:
+                return poses
+        full_pitch = isolated and is_safe(make(0.0, narrower_lens=True, full_pitch=True))
+        return largest_safe_path(lambda scale: make(scale, narrower_lens=True, full_pitch=full_pitch))
+
+    if paced(template, motion_profile):
+        pilot = plan(np.linspace(0., 1., 241))
+        if pilot is None:
+            return CameraPath([home] * num_frames, fps)
+        times = motion_times(pilot, aspect, stars, template, motion_profile, num_frames, flow_edges=flow_edges)
+    else:
+        times = [i / (num_frames-1) for i in range(num_frames)]
+    if speed_curve:
+        grid = np.linspace(0., 1., num_frames)
+        times = np.interp(warp_time(grid, speed_curve), grid, times)
+    return CameraPath(plan(times) or [home] * num_frames, fps)
 
 
 def _framing_fov(camera_z: float, scale: float) -> float:
@@ -565,6 +754,15 @@ def _focus_cruise_phase(t: float, arc: BPoly, count: int):
 def _template_phase(
     template: str, t: float, focus_xy: tuple[float, float],
 ) -> tuple[float, tuple[float, float], float, float, float]:
+    if template == "stellar_journey":
+        # A sustained approach with a banking pass and a quiet final framing.
+        turn = _ease_between(t, .12, .95)
+        return t, focus_xy, -.78 + 1.23*turn, .42*math.sin(math.pi*t), -.78*math.sin(math.tau*t)
+    if template == "deep_drift":
+        # Closed, low-amplitude ellipse. No accumulated noise or random roll.
+        a = math.tau*t
+        travel = math.sin(math.pi*t)**2 if 0 < t < 1 else 0.
+        return travel, focus_xy, .49*math.sin(a), .55*math.cos(a), .16*math.sin(a)
     if template == "isolated_orbit":
         travel = _ease_between(min(t, 1.0 - t), 0.0, 0.25)
         # Move over the top half of an ellipse between the two showcase holds.
@@ -596,8 +794,8 @@ def estimate_salient_focus(starless: np.ndarray, *, aspect: float | None = None)
     return (float(x[col]), float(y[row]))
 
 
-def estimate_luminous_focus(starless: np.ndarray) -> tuple[float, float]:
-    """Centroid of the dominant diffuse object, robust to compact bright knots."""
+def _luminous_moments(starless: np.ndarray):
+    """Moments of the dominant diffuse object, robust to compact bright knots."""
     h, w = starless.shape[:2]
     scale = min(1.0, 320 / max(h, w))
     size = (max(1, round(w * scale)), max(1, round(h * scale)))
@@ -606,14 +804,62 @@ def estimate_luminous_focus(starless: np.ndarray) -> tuple[float, float]:
     glow = cv2.GaussianBlur(luma, (0, 0), max(1.0, 0.024 * min(size)))
     sky, peak = np.percentile(glow, (40, 99.7))
     if peak - sky < 1e-5:
-        return 0.0, 0.0
+        return None, size
     weights = np.clip((glow - sky) / (peak - sky) - 0.12, 0.0, 1.0)
     _, labels = cv2.connectedComponents((weights > 0).astype(np.uint8))
     masses = np.bincount(labels.ravel(), weights=weights.ravel())
     moments = cv2.moments(weights * (labels == masses.argmax()))
+    return (moments if moments["m00"] > 0 else None), size
+
+
+def estimate_luminous_focus(starless: np.ndarray) -> tuple[float, float]:
+    """Centroid of the dominant diffuse object in the nominal photo plane."""
+    h, w = starless.shape[:2]
+    moments, size = _luminous_moments(starless)
+    if moments is None:
+        return 0., 0.
     x = (moments["m10"] / moments["m00"] + 0.5) / size[0]
     y = (moments["m01"] / moments["m00"] + 0.5) / size[1]
     return float((2 * x - 1) * w / h), float(1 - 2 * y)
+
+
+def estimate_galaxy_axis(starless: np.ndarray) -> tuple[float, float]:
+    """Find a stable major axis in world XY, positive to the right and up."""
+    moments, (w, h) = _luminous_moments(starless)
+    if moments is None:
+        return 1., 0.
+    sx = starless.shape[1] * h / (starless.shape[0] * w)
+    xx = moments["mu20"] * sx*sx
+    xy = -moments["mu11"] * sx  # image rows increase downwards
+    yy = moments["mu02"]
+    # Nearly round objects and knots have no useful orientation.
+    if math.hypot(xx-yy, 2*xy) < .18*(xx+yy) or xx+yy <= moments["m00"]*(.04*h)**2:
+        return 1., 0.
+    angle = .5*math.atan2(2*xy, xx-yy)
+    if abs(math.cos(angle)) < .02:
+        return 0., 1.
+    return math.cos(angle), math.sin(angle)
+
+
+def estimate_shadow_side(starless: np.ndarray, focus: tuple[float, float]) -> tuple[float, float]:
+    """Find an extended dark side, ignoring individual stars and off-photo samples."""
+    h, w = starless.shape[:2]
+    scale = min(1., 400/max(w, h))
+    small = cv2.resize(starless, (max(1, round(w*scale)), max(1, round(h*scale))), interpolation=cv2.INTER_AREA)
+    light = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    rows, cols = light.shape
+    dx = ((np.arange(cols)+.5)*2/cols-1)*w/h - focus[0]
+    dy = 1-(np.arange(rows)+.5)*2/rows - focus[1]
+    r2 = dx[None, :]**2 + dy[:, None]**2
+    weights = np.exp(-r2/.11) * (r2 < .36)
+    if weights.sum() < 1.:
+        return -1., 0.
+    centered = weights * (np.average(light, weights=weights) - light)
+    x, y = (centered*dx).sum(), (centered*dy[:, None]).sum()
+    norm = math.hypot(x, y)
+    if norm < .001*weights.sum():
+        return -1., 0.
+    return float(x/norm), float(y/norm)
 
 
 def estimate_secondary_focus(

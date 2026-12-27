@@ -64,6 +64,10 @@ def _project_payload(state: ProjectState) -> dict:
         if scene[name] is not None:
             scene[name] = os.fspath(scene[name])
     camera["out_dir"] = os.fspath(camera["out_dir"])
+    if not camera["speed_curve"]:
+        del camera["speed_curve"]
+    if camera["motion_profile"] == "auto":
+        del camera["motion_profile"]
     if not camera["view_keys"]:
         del camera["view_keys"]
     if camera["template_duration_sec"] is None:
@@ -178,6 +182,7 @@ def load_project(path: str | Path) -> ProjectState:
                 scene[name] = Path(scene[name])
         scene["local_edits"] = tuple(LocalEdit(**edit) for edit in scene.get("local_edits", ()))
         camera = dict(data["camera_config"])
+        camera["speed_curve"] = tuple(camera.get("speed_curve", ()))
         angle = camera.get("orbit_deg")
         if camera.get("camera_mode") == "starship_voyage" and isinstance(angle, (int, float)):
             if STARSHIP_ORBIT_RANGE[1] < angle <= 150.0:

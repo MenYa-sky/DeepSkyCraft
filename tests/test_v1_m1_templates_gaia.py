@@ -37,7 +37,9 @@ def test_cinematic_templates_close_exactly_and_keep_all_four_corners(ray_aligned
         name: build_camera_template(
             name, focus_b_xy=b, photo_aspect=aspect if ray_aligned and name != "elliptical" else None, **opts,
         )
-        for name in CAMERA_TEMPLATES if name not in ("turntable", "starship_voyage", "cloud_drift", "cloud_volume", "cloud_reveal", "cloud_immersion")
+        for name in CAMERA_TEMPLATES if name not in ("turntable", "starship_voyage", "cloud_drift", "cloud_volume",
+                                                   "cloud_reveal", "cloud_immersion", "stellar_journey", "galactic_pan",
+                                                   "orbit_reveal", "galaxy_flyby", "nebula_canyon", "starfield_return")
     }
     home = CameraPose((0.0, 0.0, camera_z), (0.0, 0.0, 0.0))
     for path in paths.values():
@@ -47,7 +49,7 @@ def test_cinematic_templates_close_exactly_and_keep_all_four_corners(ray_aligned
             pose, aspect, lower, upper, margin, ray_aligned_home_z=camera_z if ray_aligned else None,
         ) for pose in path.poses)
     trajectories = {tuple(pose.eye for pose in path.poses) for path in paths.values()}
-    assert len(trajectories) == 5
+    assert len(trajectories) == 6
     assert min(p.eye[2] for p in paths["breathe"].poses) > min(p.eye[2] for p in paths["push_in"].poses)
     assert paths["elliptical"].poses == build_safe_cinematic_path(**opts).poses
     assert paths["elliptical"].poses == build_camera_template("cinematic", **opts).poses

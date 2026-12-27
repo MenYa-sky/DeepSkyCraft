@@ -137,7 +137,11 @@ def test_vertical_gpu_export_is_inscribed_and_all_templates_remain_safe(tmp_path
             path, _ = build_camera_path_for_scene(scene, replace(
                 config, camera_mode=name, aspect_preset=preset, duration_sec=4, fps=30,
             ))
-            assert path.poses[0] == path.poses[-1]
+            if name in ("stellar_journey", "galactic_pan", "orbit_reveal", "galaxy_flyby",
+                        "nebula_canyon", "starfield_return"):
+                assert path.poses[0] != path.poses[-1]
+            else:
+                assert path.poses[0] == path.poses[-1]
             assert all(pose_stays_within_frustum(
                 pose, width / height, scene.volume.bounds_min, scene.volume.bounds_max, 0.02,
                 ray_aligned_home_z=default_camera_z(scene.volume.fov_y_deg),

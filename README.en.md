@@ -49,6 +49,8 @@
 
 **Inspect stars.** Choose cached, standard or deep catalog lookup. Overlay the source photo and select a star to inspect its ID, distance and confidence. See [setup and licensing](./docs/使用指南.md#使用-starnet2-去星) for the optional portable StarNet2 CLI.
 
+**Plan a shot.** Open the NGC 7000 sample, choose **星云峡谷** (Nebula Canyon) and pick a dust lane. After building the scene, try the suggested duration or adjust the nine speed controls. The [guide](./docs/使用指南.md) covers all seven new camera paths.
+
 ## Screenshot
 
 <img src="./docs/images/studio-home.png" width="100%" alt="DeepSkyCraft home screen with actions to start from a photo or open a project" />

@@ -46,6 +46,34 @@ def window(tmp_path, monkeypatch):
         app.processEvents()
 
 
+@pytest.mark.parametrize("mode", ["orbit_reveal", "galaxy_flyby", "nebula_canyon", "starfield_return"])
+def test_advanced_selection_and_reverse_preview(window, mode, monkeypatch):
+    from deepskycraft.ui import workbench
+
+    win, _ = window
+    win._select_camera_mode(mode)
+    assert win.motion_profile.isEnabled()
+    camera = win._camera_config()
+    assert camera.camera_mode == mode and camera.one_way
+    win._select_camera_mode("elliptical")
+    win._restore_camera_settings(camera)
+    assert win._camera_config().camera_mode == mode
+    now = 100.
+    monkeypatch.setattr(workbench, "monotonic", lambda: now)
+    frames = [np.full((6, 6, 3), i, np.uint8) for i in range(10)]
+    for profile, expected in (("auto", [9, 7, 0]), ("loop", [0, 2, 0])):
+        cache = workbench._LivePreview(None, replace(camera, motion_profile=profile),
+                                       frames, len(frames) / camera.duration_sec)
+        win._play_live_preview(cache)
+        start = win._live_started
+        for cycle, index in zip((1., 1.25, 2.), expected):
+            now = start + cycle * camera.duration_sec
+            win._show_live_frame()
+            assert win.preview._image.toImage().pixelColor(0, 0).red() == index
+            assert win.timeline.value() == cache.timeline_tick(index, win.timeline.maximum())
+        win._stop_live_preview()
+
+
 def test_workbench_rail_optional_layers_and_cavity(window, photo):
     from PySide6.QtWidgets import QPushButton
 
@@ -97,7 +125,8 @@ def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path,
     assert workbench._scene_config() == cfg
     assert [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())] == [
         "starship_voyage", "elliptical", "cloud_drift", "cloud_volume", "cloud_reveal", "cloud_immersion",
-        "push_in", "breathe", "multi_focus",
+        "push_in", "breathe", "multi_focus", "stellar_journey", "galactic_pan", "deep_drift",
+        "orbit_reveal", "galaxy_flyby", "nebula_canyon", "starfield_return",
     ] + ([legacy] if mapped == legacy else [])
     assert workbench.camera_mode.currentData() == mapped
     saved = save_project(tmp_path / "loaded.dscraft", workbench._project_state())
