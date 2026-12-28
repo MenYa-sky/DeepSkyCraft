@@ -53,6 +53,8 @@
 
 **动态画质。** 在硬件与预览中选择 24 或 30 帧/秒。用高清云层预览细星、星团与云丝的相对运动。视频默认使用软件 H.264，也可在支持的机器上选择 NVIDIA NVENC。
 
+**多镜头。** 从检查与导出打开多镜头编排与转场，加入当前镜头、工程或视频。可先预览过渡，保存为 `.dscut` 后继续编辑，再导出一条 MP4。 安装源码依赖后，运行 `python scripts/demo_sequence.py outputs/sample-tour` 可用三张仓库样片离线生成 10 秒示例。请指定尚不存在的输出目录。
+
 ## 截图
 
 <img src="./docs/images/studio-home.png" width="100%" alt="DeepSkyCraft 首页，左侧从照片开始，右侧打开工程" />

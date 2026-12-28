@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 import os
 from pathlib import Path
@@ -85,10 +86,15 @@ def transcode_share_video(
 class VideoWriter:
     """Encode (height, width, 3) uint8 RGB frames and publish atomically."""
 
-    def __init__(self, path: str | Path, width: int, height: int, fps: int = 30, *, encoder="libx264") -> None:
+    def __init__(
+        self, path: str | Path, width: int, height: int, fps: int = 30, *,
+        encoder="libx264", overwrite: bool = True, before_publish: Callable[[], None] | None = None,
+    ) -> None:
         if encoder not in ("libx264", "h264_nvenc"):
             raise ValueError("Unsupported H.264 encoder")
         self.encoder = encoder
+        self._overwrite = overwrite
+        self._before_publish = before_publish
         if width <= 0 or height <= 0 or width % 2 or height % 2:
             raise ValueError("H.264 yuv420p requires positive, even width and height")
         if fps <= 0:
@@ -173,7 +179,16 @@ class VideoWriter:
         try:
             if exc_type is None:
                 self._finish(process)
-                temporary_path.replace(self.path)
+                if self._before_publish is not None:
+                    self._before_publish()
+                if self._overwrite:
+                    temporary_path.replace(self.path)
+                elif os.name == "nt":
+                    # Windows rename fails atomically if the destination exists.
+                    temporary_path.rename(self.path)
+                else:
+                    # POSIX rename can replace the destination; hard-link creation cannot.
+                    os.link(temporary_path, self.path)
             elif isinstance(exc, BrokenPipeError):
                 self._finish(process)
                 raise RuntimeError("FFmpeg closed its frame input before encoding finished") from exc
