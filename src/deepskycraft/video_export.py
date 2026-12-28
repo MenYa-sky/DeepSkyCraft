@@ -85,7 +85,10 @@ def transcode_share_video(
 class VideoWriter:
     """Encode (height, width, 3) uint8 RGB frames and publish atomically."""
 
-    def __init__(self, path: str | Path, width: int, height: int, fps: int = 30) -> None:
+    def __init__(self, path: str | Path, width: int, height: int, fps: int = 30, *, encoder="libx264") -> None:
+        if encoder not in ("libx264", "h264_nvenc"):
+            raise ValueError("Unsupported H.264 encoder")
+        self.encoder = encoder
         if width <= 0 or height <= 0 or width % 2 or height % 2:
             raise ValueError("H.264 yuv420p requires positive, even width and height")
         if fps <= 0:
@@ -109,6 +112,8 @@ class VideoWriter:
 
         # The child receives a relative ASCII filename. Python handles the Unicode
         # working directory and publishes the completed video under its real name.
+        options = (["-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "17", "-b:v", "0"]
+                   if self.encoder == "h264_nvenc" else ["-crf", "18", "-preset", "medium"])
         command = [
             ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-xerror",
             "-abort_on", "empty_output", "-y",
@@ -117,7 +122,7 @@ class VideoWriter:
             "-i", "pipe:0", "-an", "-vf",
             "scale=out_color_matrix=bt709,format=yuv420p,"
             "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium",
+            "-c:v", self.encoder, "-pix_fmt", "yuv420p", *options,
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-movflags", "+faststart", self._temporary_path.name,
         ]

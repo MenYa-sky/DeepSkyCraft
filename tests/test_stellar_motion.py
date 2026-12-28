@@ -109,3 +109,29 @@ def test_single_filament_and_supplied_layers_are_untouched():
     supplied = replace(atlas, track_halos=False)
     kept, sprites = transfer_spikes(sky, sky+core, xy, supplied)
     assert kept is sky and sprites is supplied
+
+
+def test_displaced_star_keeps_core_tint_with_and_without_shutter():
+    from deepskycraft.contracts import CameraPose
+    from deepskycraft.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+
+    background = np.full((256, 256, 3), .08, 'f')
+    cloud = build_hd_nebula_cloud(background)
+    stars = replace(_stars(), positions=np.array([[0., 0., .85]], 'f'))
+    y, x = np.mgrid[-128:128, -128:128]
+    core = (np.exp(-(x*x+y*y)/29)[..., None] * [.4, .75, .15]).astype('f')
+    sprites = extract_star_sprite_atlas(core, np.array([[128., 128.]]), stars, track_halos=True)
+    tinted = replace(sprites, moving_tint=np.ones((1, 3), 'f'))
+    config = HdCloudRenderConfig(256, 256, supersample=False)
+
+    def pose(offset):
+        return CameraPose((offset, 0., default_camera_z()), (offset, 0., 0.))
+
+    with WgpuHdCloudRenderer() as renderer:
+        renderer.upload_scene(cloud, stars, tinted)
+        home = renderer.render_frame(pose(0.), config)
+        assert home[..., 1].max() > home[..., 2].max() + 60
+        for shutter in (None, (pose(.4), pose(.4)), (pose(.32), pose(.48))):
+            frame = renderer.render_frame(pose(.4), replace(config, shutter_poses=shutter))
+            peak = frame.reshape(-1, 3).max(axis=0)
+            assert peak.min() > 55 and np.ptp(peak) <= 3

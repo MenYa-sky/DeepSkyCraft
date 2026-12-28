@@ -38,6 +38,25 @@ def scene(tmp_path_factory):
     return prepare_volume_scene(VolumeSceneConfig(path, use_gaia=False))
 
 
+@pytest.mark.parametrize("mode, tour", [("nebula_canyon", True), ("orbit_reveal", False)])
+def test_web_exports_desktop_foreground_and_dust(scene, tmp_path, mode, tour):
+    from deepskycraft.pipeline import _scene_for_camera
+
+    source = replace(scene, resolved_target_type="emission")
+    expected = _scene_for_camera(source, mode).volume
+    assert not np.array_equal(expected.front_depth, source.volume.front_depth)
+    camera = CameraExportConfig(camera_mode=mode, duration_sec=1)
+    export_web_bundle(source, camera, tmp_path, WebExportConfig(include_auto_tour=tour))
+    meta = json.loads((tmp_path / "scene.json").read_text(encoding="utf8"))
+    bounds = meta["geometry_ranges"]["front_depth"]
+    span = bounds["max"] - bounds["min"]
+    depth = np.array(Image.open(tmp_path / "geometry.png"))[..., 2] * (span / 255) + bounds["min"]
+    np.testing.assert_allclose(depth, expected.front_depth, atol=span / 510 + 1e-7)
+    for name, layer in (("dust", expected.dust_transmittance), ("foreground_alpha", expected.foreground_alpha)):
+        np.testing.assert_array_equal(np.array(Image.open(tmp_path / (name + ".png"))),
+                                      np.rint(layer * 255).astype(np.uint8))
+
+
 def test_assets_reconstruct_geometry_photometry_and_stars(scene, tmp_path):
     camera = CameraExportConfig(post_process=PostProcessConfig(1.23, .93, .8, temperature=-.4))
     # A constant fourth plane exercises PNG's fully transparent RGBA texels.

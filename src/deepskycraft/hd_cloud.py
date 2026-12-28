@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from numbers import Integral
 from typing import TYPE_CHECKING
@@ -106,6 +106,46 @@ class HdNebulaCloud:
 
 def _to_optical(rgb: np.ndarray) -> np.ndarray:
     return -np.log1p(-np.minimum(rgb, _WHITE_LIMIT))
+
+
+def passage_relief(cloud: HdNebulaCloud) -> HdNebulaCloud:
+    """Separate shadowed lanes from their glow, preserving the home photograph."""
+    if (cloud.config.floating_sky_cut or cloud.drift is not None or cloud.local_volume is not None
+            or not cloud.config.depth_range or not cloud.config.cloud_thickness):
+        return cloud
+    luma = cv2.cvtColor(cloud.underlay_rgb, cv2.COLOR_RGB2GRAY)
+    short = min(luma.shape)
+    fine = _smooth(luma, max(.85, .002*short))
+    local = _smooth(luma, .013*short)
+    broad = _smooth(luma, .046*short)
+    # Look for dark structure at two scales, not just dark sky or noise.
+    # Limit the influence of a bright core on its surroundings.
+    deficit = np.maximum(local - fine, 0.) + .48*np.clip(broad - local, 0., .12)
+    support = _smoothstep((local - .06)/.14) * (1.-_smoothstep((fine - .48)/.28))
+    gain = support * np.minimum(.32, .74*np.maximum(0., deficit-.006)/np.maximum(fine, .10))
+    gain = _smooth(gain, max(.7, .0014*short))
+    if not gain.any():
+        return cloud
+    # A bounded gap fits inside the validated frustum. Translating both
+    # walls together preserves the thickness of the foreground sheet.
+    headroom = cloud.bounds_max[2] - (cloud.front_depth + .5*cloud.front_thickness)
+    gap = .075 * min(1., cloud.config.depth_range/.85, cloud.config.cloud_thickness/.24)
+    depth = cloud.front_depth + np.clip(headroom, 0., gap)
+    # For original optical radiance (1-a)*B + a*F, lift B by (1+g)
+    # and solve exactly for the new alpha and premultiplied foreground.
+    back = _to_optical(cloud.underlay_rgb)
+    gain = np.minimum(gain, _OPTICAL_LIMIT/np.maximum(back.max(axis=2), .01) - 1.)
+    gain = np.maximum(gain, 0.)
+    alpha = (cloud.foreground_alpha + gain) / (1.+gain)
+    back *= 1. + gain[..., None]
+    front = _to_optical(cloud.foreground_rgb)
+    front *= (cloud.foreground_alpha / np.maximum(alpha, 1e-8))[..., None]
+    transmittance = np.minimum(cloud.dust_transmittance, 1./(1.+gain))
+    photo = replace(cloud._photometry, underlay=-np.expm1(-back), foreground=-np.expm1(-front),
+                    alpha=alpha, transmittance=transmittance)
+    return replace(cloud, underlay_rgb=photo.underlay, foreground_rgb=photo.foreground,
+                   foreground_alpha=alpha, front_depth=depth, dust_transmittance=transmittance,
+                   _photometry=photo)
 
 
 def _split_optical(

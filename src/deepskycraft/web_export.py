@@ -24,7 +24,7 @@ from .contracts import default_camera_z
 from .hd_cloud import _OVERSCAN
 from .pipeline import (
     CameraExportConfig, PreparedVolumeScene, Progress, _camera_stars, _check_video_output_dir,
-    _paced_scene, _rgb8, build_camera_path_for_scene,
+    _paced_scene, _rgb8, _scene_for_camera, build_camera_path_for_scene,
 )
 from .renderers.wgpu_hd_cloud_renderer import _slices
 from .video_export import resolve_output_dimensions
@@ -131,11 +131,12 @@ def _check_scene(scene: PreparedVolumeScene, out: Path) -> None:
 
 
 def _write_scene(scene, cam_cfg, stage, cfg, progress, *, gallery=False):
-    cloud = scene.volume
     w, h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     poses, focus = _tour(scene, cam_cfg, cfg.include_auto_tour)
     if cam_cfg.paced:
-        scene = _paced_scene(scene)
+        # Use the same foreground depth and photometry as the desktop renderer.
+        scene = _paced_scene(_scene_for_camera(scene, cam_cfg.camera_mode))
+    cloud = scene.volume
     layers = (("underlay.webp", cloud.underlay_rgb), ("dust.webp" if gallery else "dust.png", cloud.dust_transmittance),
               ("foreground.webp", cloud.foreground_rgb),
               ("alpha.webp" if gallery else "foreground_alpha.png", cloud.foreground_alpha))

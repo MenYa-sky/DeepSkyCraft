@@ -51,6 +51,8 @@
 
 **Plan a shot.** Open the NGC 7000 sample, choose **星云峡谷** (Nebula Canyon) and pick a dust lane. After building the scene, try the suggested duration or adjust the nine speed controls. The [guide](./docs/使用指南.md) covers all seven new camera paths.
 
+**Preview motion.** Choose a 24 or 30 fps preview target. Inspect faint stars and cloud detail in HD Cloud mode. Video export uses software H.264 by default, with optional NVIDIA NVENC on supported systems.
+
 ## Screenshot
 
 <img src="./docs/images/studio-home.png" width="100%" alt="DeepSkyCraft home screen with actions to start from a photo or open a project" />

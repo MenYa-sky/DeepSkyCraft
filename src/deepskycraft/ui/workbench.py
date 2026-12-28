@@ -44,7 +44,7 @@ from ..camera_paths import (
     resolve_focus_points, sample_focus_arc,
 )
 from ..channel_compose import CHANNELS, CHANNEL_EXTENSIONS, compose_channels, save_composite
-from ..hardware import detect_hardware_profile, recommend_settings
+from ..hardware import detect_hardware_profile, preview_cache_mib, recommend_settings
 from ..contracts import CameraPose, default_camera_z, look_at
 from ..free_explore import FreeExploreCamera
 from ..preview_session import ExploreSession, PreviewSession
@@ -654,6 +654,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._sample_ready.connect(self._buffer_sample)
         self._buffer = None
         self._buffer_timer = QTimer(self)
+        self._buffer_timer.setSingleShot(True)
+        self._buffer_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._buffer_timer.timeout.connect(self._play_buffer)
         self._detail_timer.timeout.connect(self._refresh_detail_preview)
         self._warm_job = self._warm_key = None
@@ -723,6 +725,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._focus_points: tuple[tuple[float, float], ...] = ()
         self._focus_arc_bows: tuple[float, ...] = ()
         self._hardware_recommendation = None
+        self._hardware_profile = None
         self._gpu_name = ""
         self._batch_update.connect(self._batch_progress)
         self._manual_focus: tuple[float, float] | None = None
@@ -812,7 +815,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         for widget in (*self._grade_sliders, self.dolly, self.orbit, self.duration,
                        self.custom_width, self.custom_height):
             widget.valueChanged.connect(self._schedule_autosave)
-        for widget in (self.aspect_preset, self.output_width, self.camera_mode, self.motion_profile):
+        for widget in (self.aspect_preset, self.output_width, self.camera_mode, self.motion_profile, self.encoder):
             widget.currentIndexChanged.connect(self._schedule_autosave)
         self.also_export_1080p.toggled.connect(self._schedule_autosave)
         for widget in (self.dolly, self.orbit, self.duration):
@@ -1231,7 +1234,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _load_hardware(self) -> None:
         if self._hardware_recommendation is not None:
             return
-        profile = detect_hardware_profile()
+        profile = self._hardware_profile = detect_hardware_profile()
         rec = self._hardware_recommendation = recommend_settings(profile)
         vram = f"{profile.vram_gb:.1f} GB" if profile.vram_gb is not None else "显存未知"
         ram = f"{profile.ram_gb:.0f} GB" if profile.ram_gb is not None else "未知"
@@ -2306,6 +2309,12 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.export_button.clicked.connect(self._request_export)
         self.export_button.setIcon(theme.icon("export", theme.INK))
         export.addRow("输出宽度", self.output_width)
+        self.encoder = _combo([("H.264 · 软件", "libx264"), ("H.264 · NVIDIA NVENC", "h264_nvenc")])
+        self.encoder.setAccessibleName("视频编码器")
+        self.encoder.setToolTip("硬件编码需要支持 NVENC 的 NVIDIA 显卡和驱动。默认软件编码。")
+        export.addRow("编码器", self.encoder)
+        self.render_estimate = studio_label("", "muted", wrap=True)
+        export.addRow(self.render_estimate)
         self.specs = {}
         for key in ("分辨率", "画幅", "帧率", "时长", "运镜"):
             value = self.specs[key] = studio_label("", "data")
@@ -2373,11 +2382,16 @@ class DeepSkyCraftWorkbench(StudioWindow):
         preview_sizes = (384, 512, 540, 640, _DEFAULT_PREVIEW_EDGE)
         self.preview_width = _combo([(f"预览 {size}px", size) for size in preview_sizes], selected=len(preview_sizes)-1)
         self.preview_width.currentIndexChanged.connect(self._preview_width_changed)
+        self.preview_fps = _combo([("24 帧/秒", 24), ("30 帧/秒", 30)])
+        self.preview_fps.setAccessibleName("预览帧率")
+        self.preview_fps.setToolTip("仅影响动态预览。可用内存不足时减少缓存帧，保持原片长。")
+        self.preview_fps.currentIndexChanged.connect(self._preview_width_changed)
         self.apply_hardware_button = QPushButton("应用推荐设置")
         self.apply_hardware_button.clicked.connect(self._apply_hardware)
         hardware_row = QHBoxLayout()
         hardware_row.addWidget(self.apply_hardware_button)
         hardware_row.addWidget(self.preview_width)
+        hardware_row.addWidget(self.preview_fps)
         hardware.addLayout(hardware_row)
         settings.addWidget(self.hardware_group)
         self.cache_group = QGroupBox("项目缓存")
@@ -2413,6 +2427,19 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.specs["帧率"].setText(f"{camera.fps:g} fps")
         self.specs["时长"].setText(f"{camera.duration_sec:g} 秒 · {frames} 帧")
         self.specs["运镜"].setText(f"自由运镜 · {len(camera.view_keys)} 个机位" if camera.authored else self.camera_mode.currentText())
+        self.render_estimate.setText("")
+        depth_map = getattr(getattr(self.scene, "volume", None), "main_depth", None)
+        if depth_map is not None and self.scene.engine == "hd_cloud":
+            # Estimate target textures (2 RGBA16F + RGBA8), not total VRAM.
+            scale = min(2.5, max(1., depth_map.shape[0]/height))
+            pixels = round(width*scale)*round(height*scale)
+            buffers = round(pixels*20/2**20)
+            text = f"渲染目标约 {buffers} MiB 显存，另需场景资源"
+            if camera.paced:
+                seconds = frames*(.016 + pixels/1.35e8 + (.06 if scale > 1. else 0.))
+                text = f"主片粗估 {max(1, round(.65*seconds))}–{max(2, round(1.75*seconds))} 秒 · " + text
+            self.render_estimate.setText(text)
+            self.render_estimate.setToolTip("按本机 4070 Ti 高清云层测量估算，未计入构建、分享版转码与其他任务占用。")
         name = self.scene.sample_name if self.scene is not None else None
         suffix = "_web" if self.export_modes.group.checkedId() == 1 else "_flythrough.mp4"
         self.output_filename.setText(name + suffix if name else "构建场景后显示文件名")
@@ -2516,7 +2543,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _camera_config(self) -> CameraExportConfig:
         return CameraExportConfig(
             camera_mode=self.camera_mode.currentData(), dolly_fraction=self._dollies[self._dolly_mode],
-            motion_profile=self.motion_profile.currentData(),
+            motion_profile=self.motion_profile.currentData(), encoder=self.encoder.currentData(),
             speed_curve=self._speed_curve if self.camera_mode.currentData() in PACED_CAMERAS else (),
             orbit_deg=self._angles[self._angle_mode], focus_xy=self._manual_focus,
             focus_b_xy=self._pan_end if self.camera_mode.currentData() == "galactic_pan" else None,
@@ -2666,6 +2693,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         width = self.preview_width.currentData()
         cancel = Event()
         live_camera = self._live_camera_config()
+        sampling = self._preview_sampling() if playing else {}
         sources = PreviewSources()
         if (playing and playing.sources and playing.scene is scene
                 and replace(playing.camera, post_process=live_camera.post_process) == live_camera):
@@ -2677,7 +2705,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                                                   session=self._still_session)
             else:
                 frames, fps = render_preview_sequence(scene, live_camera, preview_width=width,
-                                                      cancel_event=cancel, sources=sources)
+                                                      cancel_event=cancel, sources=sources, **sampling)
                 value = _LivePreview(scene, live_camera, frames, fps, sources)
             return scene, camera, t, playing, value, sources
 
@@ -2762,6 +2790,13 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._request_preview()
 
     def _speed_changed(self):
+        if self._buffer is not None and self._buffer_clock is not None:
+            now = monotonic()
+            elapsed = (now - self._buffer_clock) * self._buffer_speed
+            self._buffer_speed = self.speed.currentData()
+            self._buffer_clock = now - elapsed / self._buffer_speed
+            self._buffer_timer.stop()
+            self._play_buffer()
         if self._live_timer.isActive():
             now = monotonic()
             elapsed = (now - self._live_started) * self._play_speed
@@ -3140,6 +3175,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._set_camera_motion(camera.camera_mode, camera.dolly_fraction, camera.orbit_deg)
         _select_data(self.motion_profile, camera.motion_profile)
         self._speed_curve = camera.speed_curve
+        _select_data(self.encoder, camera.encoder)
         self._manual_focus = camera.focus_xy
         self._focus_arc_bows = camera.focus_arc_bows
         points = camera.focus_points
@@ -4063,6 +4099,11 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._live_cache = None
         self.timeline.set_frames()
 
+    def _preview_sampling(self):
+        self._load_hardware()
+        return dict(preview_fps=self.preview_fps.currentData(), max_frames=1800,
+                    cache_mib=preview_cache_mib(self._hardware_profile))
+
     def _toggle_live_preview(self) -> None:
         if self._live_timer.isActive() or self._live_cancel is not None:
             self._stop_live_preview()
@@ -4085,6 +4126,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         cancel = self._live_cancel = Event()
         start_fraction = self._timeline_fraction()
         preview_width = self.preview_width.currentData()
+        sampling = self._preview_sampling()
 
         def render(progress: Progress) -> _LivePreview | None:
             prepared, view = scene, camera
@@ -4096,7 +4138,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
             frames, fps = render_preview_sequence(prepared, view, preview_width=preview_width,
                                                   on_progress=progress, cancel_event=cancel, sources=sources,
-                                                  on_sample=sample, start_fraction=start_fraction)
+                                                  on_sample=sample, start_fraction=start_fraction, **sampling)
             if frames:
                 return _LivePreview(prepared, view, frames, fps, sources)
             return None
@@ -4112,8 +4154,12 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._buffer_start = self.timeline.value()
             self._buffer_next = index
             self._buffer_last = None
-            self._buffer_timer.setSingleShot(True)
+            self._buffer_clock = None
+            self._buffer_first = index
+            self._buffer_arrival = monotonic()
+            self._buffer_count = 0
         self._buffer.frames[index] = frame
+        self._buffer_count += 1
         if not self._buffer_timer.isActive():
             self._play_buffer()
 
@@ -4122,19 +4168,45 @@ class DeepSkyCraftWorkbench(StudioWindow):
         if sample is None:
             return
         index = self._buffer_next
-        if index >= len(sample.frames) or sample.frames[index] is None:
+        count = len(sample.frames)
+        if index >= count:
             return
+        now = monotonic()
+        if self._buffer_clock is None:
+            # Samples arrive in order from the selected slot, wrapping once.
+            # Keep a short lead. On slower GPUs also reserve enough to cover
+            # the measured gap between production and playback speeds.
+            self._buffer_speed = self.speed.currentData()
+            rate = sample.fps * self._buffer_speed
+            ready = min(count, self._buffer_first + self._buffer_count) - index
+            remaining = count - index
+            if ready < min(remaining, max(2, math.ceil(.20 * rate))):
+                return
+            production = (self._buffer_count - 1) / max(.001, now - self._buffer_arrival)
+            if ready < remaining * max(0., 1. - production / rate):
+                return
+            self._buffer_clock = now - sample.times[index] / self._buffer_speed
+        elapsed = (now - self._buffer_clock) * self._buffer_speed
+        slot = sample.slot(elapsed)
+        if slot < index:
+            self._buffer_timer.start(max(1, math.ceil(1000 * (sample.times[index]-elapsed) / self._buffer_speed)))
+            return
+        if sample.frames[index] is None:
+            self._buffer_clock = None
+            return
+        # A busy GUI may deliver a timer late. Skip only completed samples.
+        index = min(slot, self._buffer_first + self._buffer_count - 1)
         self.preview.show_guides = False
         self._display_sample(sample, index)
         self._buffer_last = index
         self._buffer_next = index + 1
         duration = sample.camera.duration_sec
-        seconds = sample.times[index]
         with QSignalBlocker(self.timeline):
             self.timeline.setValue(sample.timeline_tick(index, self.timeline.maximum()))
         self._update_timeline_label()
         until = sample.times[index + 1] if index+1 < len(sample.frames) else duration
-        self._buffer_timer.start(max(1, round(1000 * (until-seconds) / self.speed.currentData())))
+        deadline = self._buffer_clock + until / self._buffer_speed
+        self._buffer_timer.start(max(1, math.ceil(1000 * (deadline - monotonic()))))
 
     def _clear_buffer(self, restore=True):
         self._buffer_timer.stop()
@@ -4157,8 +4229,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._live_cache = result
         start = self._buffer_start if self._buffer is not None else self.timeline.value()
         slot = self._buffer_last if self._buffer is not None else None
+        clock = self._buffer_clock if slot is not None else None
         self._clear_buffer(restore=False)
-        self._play_live_preview(result, slot=slot)
+        self._play_live_preview(result, slot=slot, clock=clock)
         self._live_start_timeline = start
         if result.sources and not self._cache_matches(result):
             self._detail_timer.start()
@@ -4171,7 +4244,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 self.preview.set_comparison(cache.sources.before[index], _GRADE_LABELS)
         self.preview.set_image(frame)
 
-    def _play_live_preview(self, cache: _LivePreview, *, slot=None) -> None:
+    def _play_live_preview(self, cache: _LivePreview, *, slot=None, clock=None) -> None:
         self.view_selector.setCurrentIndex(0)
         self.preview.show_guides = False
         self._playing = cache
@@ -4185,6 +4258,12 @@ class DeepSkyCraftWorkbench(StudioWindow):
         if slot is not None:
             seconds = cache.times[slot]
         self._live_started = monotonic() - seconds / self._play_speed
+        if clock is not None and (monotonic() - clock) * self._play_speed < cache.camera.duration_sec:
+            self._live_started = clock
+        self._fps_start = monotonic()
+        self._fps_samples = 0
+        self._last_displayed = None
+        self._display_fps = None
         self._show_live_frame()
         self._sync_live_actions()
         self._play_status()
@@ -4194,7 +4273,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
             return
         mode = "A/B 对比" if self._comparing else "动态预览"
         speed = "1:1 实时节奏" if self._play_speed == 1 else f"{self._play_speed:g}×"
-        self.statusBar().showMessage(f"正在{mode}（{speed} · {self._playing.camera.duration_sec:g}s）")
+        actual = f" · 实播 {self._display_fps:.1f} 帧/秒" if self._display_fps is not None else ""
+        self.statusBar().showMessage(f"正在{mode}（{speed} · {self._playing.camera.duration_sec:g}s）"
+                                     f"缓存 {self._playing.fps:g} 帧/秒{actual}")
 
     def _show_live_frame(self) -> None:
         cache = self._playing
@@ -4212,6 +4293,14 @@ class DeepSkyCraftWorkbench(StudioWindow):
         # index on the way back but keep scheduling on the forward clock.
         index = len(cache.frames)-1-slot if cycle % 2 and cache.camera.one_way else slot
         self._display_sample(cache, index)
+        now = monotonic()
+        if index != self._last_displayed:
+            self._fps_samples += 1
+            self._last_displayed = index
+        if now - self._fps_start >= 1.:
+            self._display_fps = self._fps_samples / (now - self._fps_start)
+            self._fps_start, self._fps_samples = now, 0
+            self._play_status()
         with QSignalBlocker(self.timeline):
             self.timeline.setValue(cache.timeline_tick(index, self.timeline.maximum()))
         self._update_timeline_label()
@@ -4539,13 +4628,16 @@ class DeepSkyCraftWorkbench(StudioWindow):
             return
         if self._job and self._job.cancel.is_set():
             return
-        if self.progress_bar.maximum() != total:
+        if (self.progress_bar.maximum() != total
+                or self._previous_progress is not None and self._previous_progress[0] > done):
             self._previous_progress = None
             self._seconds_per_unit = None
         self.progress_bar.setRange(0, total)
         self.progress_bar.setValue(done)
         remaining = None
         message = f"渲染帧 {done}/{total}" if stage == "render" else _PROGRESS_LABELS.get(stage, stage)
+        if stage == "render" and self._live_cancel is not None:
+            message = f"预览缓存 {done}/{total} 帧"
         now = monotonic()
         previous, timestamp = self._previous_progress or (0, self._progress_start)
         if 0 < done < total:
@@ -4554,7 +4646,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 old = self._seconds_per_unit
                 self._seconds_per_unit = rate if old is None else 0.75 * old + 0.25 * rate
             if self._seconds_per_unit is not None:
-                remaining = math.ceil(self._seconds_per_unit * (total - done))
+                remaining = max(1, math.ceil(self._seconds_per_unit * (total - done)))
         if done != previous or self._previous_progress is None:
             self._previous_progress = done, now
         self.progress_card.update_phase(message, None if stage.startswith("gaia") or stage == "hipparcos" else remaining)

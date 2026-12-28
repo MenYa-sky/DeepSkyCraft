@@ -64,6 +64,8 @@ def _project_payload(state: ProjectState) -> dict:
         if scene[name] is not None:
             scene[name] = os.fspath(scene[name])
     camera["out_dir"] = os.fspath(camera["out_dir"])
+    if camera["encoder"] == "libx264":
+        del camera["encoder"]
     if not camera["speed_curve"]:
         del camera["speed_curve"]
     if camera["motion_profile"] == "auto":
