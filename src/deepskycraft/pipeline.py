@@ -21,7 +21,7 @@ from PIL import Image
 
 from ._env import setting
 from .camera_track import MAX_KEYS, ViewKey, compile_track, duration as track_duration, preview_indices
-from .motion import ADVANCED_CAMERAS, MOTION_PROFILES, ONE_WAY_CAMERAS, paced, stabilize_estimates, warp_time
+from .motion import ADVANCED_CAMERAS, NEW_CAMERAS, MOTION_PROFILES, ONE_WAY_CAMERAS, paced, stabilize_estimates, warp_time
 from .astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache, MatchEvidence,
     _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_gaia_footprint, query_hipparcos_cone,
@@ -155,6 +155,7 @@ class CameraExportConfig:
     motion_profile: str = "auto"
     encoder: str = "libx264"
     speed_curve: tuple[float, ...] = ()
+    reverse_motion: bool = False
 
     @property
     def paced(self) -> bool:
@@ -170,6 +171,8 @@ class CameraExportConfig:
         return self.use_track and len(self.view_keys) >= 2
 
     def __post_init__(self) -> None:
+        if not isinstance(self.reverse_motion, bool) or (self.reverse_motion and self.camera_mode not in NEW_CAMERAS):
+            raise ValueError("仅当前运镜模板支持反向运镜")
         if self.motion_profile not in MOTION_PROFILES:
             raise ValueError("无效的运镜节奏")
         if self.encoder not in ("libx264", "h264_nvenc"):
@@ -823,9 +826,10 @@ def inspect_scene_quality(scene: PreparedVolumeScene, metrics: dict | None = Non
     if scene.gaia_requested and not scene.wcs_solver:
         warnings.append("WCS 解析失败，已使用估算星深。可填写天体名或坐标后重新构建。")
     if scene.engine != "gaussian_cloud" and metrics.get("camera_mode") != "starship_voyage":
-        psnr = metrics.get("first_frame_psnr_db")
+        reverse = metrics.get("reverse_motion", False)
+        psnr = metrics.get("last_frame_psnr_db" if reverse else "first_frame_psnr_db")
         if psnr is not None and psnr < 34:
-            warnings.append(f"首帧 PSNR 偏低（{psnr:.1f} dB）。")
+            warnings.append(f"{'尾' if reverse else '首'}帧 PSNR 偏低（{psnr:.1f} dB）。")
         if metrics.get("max_black_pixels_per_frame", 0) > 0:
             warnings.append("导出画面存在纯黑像素，请检查边界与黑场。")
     if scene.single_image and scene.stars.count < 5:
@@ -1065,11 +1069,18 @@ def _build_camera_path(
     elif cam_cfg.camera_mode in (*CAMERA_TEMPLATES, "cinematic"):
         focus_b = scene.auto_focus_b_xy if cam_cfg.focus_b_xy is None else cam_cfg.focus_b_xy
         hd = isinstance(volume, HdNebulaCloud)
+        # Keep a canonical forward path. Reverse only the final pose order,
+        # including its lens and speed curve. Authored tracks returned above.
+        def directed(plan: CameraPath) -> CameraPath:
+            return CameraPath(plan.poses[::-1], plan.fps) if cam_cfg.reverse_motion else plan
+
+        if cam_cfg.reverse_motion:
+            flow_edges = flow_edges[::-1]
         key = (cam_cfg.camera_mode, cam_cfg.motion_profile, cam_cfg.speed_curve, flow_edges, count, cam_cfg.fps, aspect, cam_cfg.aspect_preset,
                cam_cfg.dolly_fraction, cam_cfg.orbit_deg, focus, focus_b, points, cam_cfg.focus_arc_bows)
         cached = scene._motion_plan
         if cam_cfg.paced and cached is not None and cached[0] == key:
-            return cached[1], focus
+            return directed(cached[1]), focus
         shot_axis, pivot_depth = (1., 0.), 0.
         if cam_cfg.camera_mode in ADVANCED_CAMERAS:
             if scene.starless_working is not None:
@@ -1096,6 +1107,7 @@ def _build_camera_path(
         if cam_cfg.paced:
             check_cancelled(cancel_event)
             object.__setattr__(scene, "_motion_plan", (key, path))
+        path = directed(path)
     elif cam_cfg.camera_mode == "interstellar":
         path = build_interstellar_flythrough_path(
             **common, penetration_fraction=cam_cfg.dolly_fraction, look_yaw_deg=cam_cfg.orbit_deg,
@@ -1148,7 +1160,8 @@ def _scene_for_camera(
     preview_edge: int | None = None,
 ) -> PreparedVolumeScene:
     check_cancelled(cancel_event)
-    if (camera_mode in ("nebula_canyon", "orbit_reveal") and isinstance(scene.volume, HdNebulaCloud)
+    # Crane and orbit reveal use the same existing dust relief for cloud rims.
+    if (camera_mode in ("nebula_canyon", "orbit_reveal", "crane_rise") and isinstance(scene.volume, HdNebulaCloud)
             and scene.resolved_target_type in ("emission", "dark_dust") and not scene.local_edits
             and scene.depth_input is None and scene.thickness_input is None):
         if scene._passage_cached is not None:
@@ -1342,13 +1355,16 @@ def _pose_at_tick(path: CameraPath, tick: float) -> CameraPose:
                    fov_y_deg=a.fov_y_deg + t*(b.fov_y_deg - a.fov_y_deg))
 
 
-def _exposure_config(config, path: CameraPath, index: float, immersive: bool, *, paced_motion: bool = False):
+def _exposure_config(config, path: CameraPath, index: float, immersive: bool, *,
+                     paced_motion: bool = False, reverse_motion: bool = False):
     """Use adjacent export poses even when a preview skips intermediate frames."""
     if (immersive or paced_motion) and isinstance(config, HdCloudRenderConfig) and 0 < index < path.num_frames - 1:
-        return replace(config, shutter_poses=(_pose_at_tick(path, index - 1), _pose_at_tick(path, index + 1)))
+        step = -1 if reverse_motion else 1
+        return replace(config, shutter_poses=(_pose_at_tick(path, index - step), _pose_at_tick(path, index + step)))
     # Keep detail enhancement at a one-way destination without smearing the endpoint.
-    if paced_motion and isinstance(config, HdCloudRenderConfig) and index == path.num_frames - 1:
-        return replace(config, shutter_poses=(path.poses[-1], path.poses[-1]))
+    destination = 0 if reverse_motion else path.num_frames - 1
+    if paced_motion and isinstance(config, HdCloudRenderConfig) and index == destination:
+        return replace(config, shutter_poses=(path.poses[destination], path.poses[destination]))
     return config
 
 
@@ -1409,7 +1425,7 @@ def _render_preview_with_pose(
             config = replace(config, closeup_sharpen=cam_cfg.post_process.closeup_sharpen,
                              micro_filament=cam_cfg.post_process.micro_filament)
         exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion",
-                                    paced_motion=cam_cfg.paced)
+                                    paced_motion=cam_cfg.paced, reverse_motion=cam_cfg.reverse_motion)
         pair = PreviewSources() if sources is not None else None
         rgb = _preview_sample(renderer, exposure, pose, focus, cam_cfg, pair, cancel_event)
         return rgb, pair.before[0] if pair else None, pair.focus_uv[0] if pair else None
@@ -1542,7 +1558,7 @@ def _render_preview_sequence(
             index = indices[slot]
             pose = _pose_at_tick(path, index)
             exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion",
-                                        paced_motion=cam_cfg.paced)
+                                        paced_motion=cam_cfg.paced, reverse_motion=cam_cfg.reverse_motion)
             pair = PreviewSources() if sources is not None else None
             if pair is not None and sources.reference is not None:
                 pair.reference = [sources.reference[slot]]
@@ -1764,6 +1780,7 @@ def export_scene_video(
         native_photometry=scene._native_photometry, sprites=scene.sprites, on_progress=on_progress,
         post_process=cam_cfg.post_process, focus_xy=focus,
         dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus", "galactic_pan"), paced_motion=cam_cfg.paced,
+        reverse_motion=cam_cfg.reverse_motion and not cam_cfg.authored,
         starship=starship, photo_star_count=scene.photo_star_count, encoder=cam_cfg.encoder,
         cancel_event=cancel_event,
     )
@@ -1978,6 +1995,7 @@ def _render_volume_video(
     focus_xy: tuple[float, float] = (0.0, 0.0),
     dual_focus: bool = False,
     paced_motion: bool = False,
+    reverse_motion: bool = False,
     starship: bool = False,
     photo_star_count: int = 0,
     encoder: str = "libx264",
@@ -2054,7 +2072,8 @@ def _render_volume_video(
                 check_cancelled(cancel_event)
                 frame_start = time.perf_counter()
                 frame = renderer.render_frame(pose, _exposure_config(config, path, index, immersive,
-                                                                       paced_motion=paced_motion))
+                                                                       paced_motion=paced_motion,
+                                                                       reverse_motion=reverse_motion))
                 frame_times.append(time.perf_counter() - frame_start)
                 if pending is not None:
                     wait = time.perf_counter()
@@ -2081,7 +2100,15 @@ def _render_volume_video(
     first = first_frame.astype(np.float32)
     ref_error = first - reference
     ref_mse = float(np.mean(ref_error**2))
+    # Open shots start at the subject when reversed. Compare the home frame
+    # to the photo without changing the meaning of the first-frame metrics.
+    direction = {}
+    if reverse_motion:
+        last_mse = float(np.mean((frame.astype(np.float32) - reference)**2))
+        direction = dict(reverse_motion=True,
+                         last_frame_psnr_db=10 * math.log10(255**2 / last_mse) if last_mse else None)
     metrics = {
+        **direction,
         "first_frame_mae": float(np.abs(ref_error).mean()),
         "first_frame_psnr_db": 10 * math.log10(255**2 / ref_mse) if ref_mse else None,
         "loop_mae": float(np.abs(first - frame).mean()),

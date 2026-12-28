@@ -10,7 +10,8 @@ import numpy as np
 from scipy.interpolate import BPoly
 
 from .contracts import CameraPath, CameraPose, StarField, default_camera_z, look_at
-from .motion import ADVANCED_CAMERAS, MOTION_PROFILES, NEW_CAMERAS, motion_times, paced, warp_time
+from .camera_loops import fit_loop
+from .motion import ADVANCED_CAMERAS, LOOP_CAMERAS, MOTION_PROFILES, NEW_CAMERAS, motion_times, paced, warp_time
 from .cloud_drift import DRIFT_Z
 from .reveal_path import plan_reveal
 from .multiplane_nebula import _LAYER_DEPTHS, _RELIEF_AMPLITUDES
@@ -481,6 +482,8 @@ def _build_safe_path(
         return _template_phase(template, t, focus_xy)
 
     def plan(times):
+        if template in LOOP_CAMERAS:
+            return fit_loop(template, times, home, aspect, travel_z, orbit_x_deg, focus_xy, is_safe)
         # Re-evaluate the actual geometry at the chosen times, then verify
         # every output pose, including the final frame of one-way shots.
         phases = [phase(t) for t in times]

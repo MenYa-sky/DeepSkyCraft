@@ -127,7 +127,7 @@ def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path,
     assert workbench._scene_config() == cfg
     assert [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())] == [
         "stellar_journey", "galactic_pan", "deep_drift", "orbit_reveal",
-        "galaxy_flyby", "nebula_canyon", "starfield_return",
+        "galaxy_flyby", "nebula_canyon", "starfield_return", "crane_rise", "spiral_dive",
     ]
     assert workbench.camera_mode.currentIndex() == -1
     assert "旧工程" in workbench.camera_mode.placeholderText()

@@ -833,6 +833,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
             widget.valueChanged.connect(self._refresh_route)
         self.camera_mode.currentIndexChanged.connect(self._refresh_route)
         self.motion_profile.currentIndexChanged.connect(self._refresh_route)
+        self.reverse_motion.toggled.connect(self._reverse_changed)
+        self.reverse_motion.toggled.connect(self._refresh_route)
+        self.reverse_motion.toggled.connect(self._schedule_autosave)
         self.control_tabs.currentChanged.connect(self._tab_changed)
         self._update_crop_overlay()
         self._show_step(0)
@@ -892,7 +895,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._refresh_canvas()
         if self.control_tabs.currentIndex() == 2:
             self._detail_timer.start()
-        elif self.scene is not None and self._built_cfg == state.scene_config and self.timeline.value():
+        elif self.scene is not None and self._built_cfg == state.scene_config and (self.timeline.value() or self.reverse_motion.isChecked()):
             self._seeking.start()
         self.statusBar().showMessage("已撤销" if direction < 0 else "已重做")
 
@@ -1242,6 +1245,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
     def _tab_changed(self, index: int) -> None:
         self._update_step_heading(index)
+        if index == 1:
+            self._seek_reverse_preview()
         if index == 3:
             self._load_hardware()
 
@@ -1422,8 +1427,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
             return
         path = self._project_path
         self._recent.pop(path, None)
-        duration = self._camera_config().duration_sec
-        mode = workflow.camera_label(self._active_mode)
+        camera = self._camera_config()
+        duration = camera.duration_sec
+        mode = workflow.shot_label(camera)
         size = self.output_width.currentText().partition(" ")[0]
         self._recent[path] = (photo_thumb(self._source_preview, 160, 108), mode, f"{mode}  ·  {duration:g} 秒  ·  {size}")
         if len(self._recent) > 3:
@@ -2130,7 +2136,13 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.focus_hint = QLabel("点击预览图设置焦点")
         self.focus_hint.setObjectName("muted")
         camera.addRow(self.camera_mode)
-        camera.addRow("运镜节奏", self.motion_profile)
+        self.reverse_motion = QCheckBox("反向运镜")
+        self.reverse_motion.setToolTip("从模板尾帧返回首帧，节奏同步反转。速度曲线按实际播放时间编辑。自由运镜按机位顺序播放。")
+        timing_row = QHBoxLayout()
+        timing_row.setSpacing(8)
+        timing_row.addWidget(self.motion_profile, 1)
+        timing_row.addWidget(self.reverse_motion)
+        camera.addRow("运镜节奏", timing_row)
         camera.addRow(self.route_plot)
         self.track = TrackEditor()
         self.track.changed.connect(self._track_changed)
@@ -2441,7 +2453,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.specs["分辨率"].setText(f"{width} × {height}" if self.sample_path else "—")
         self.specs["画幅"].setText(self.aspect_preset.currentText())
         self.specs["时长"].setText(f"{camera.duration_sec:g} 秒 · {frames} 帧")
-        self.specs["运镜"].setText(f"自由运镜 · {len(camera.view_keys)} 个机位" if camera.authored else workflow.camera_label(self._active_mode))
+        self.specs["运镜"].setText(workflow.shot_label(camera))
         self.render_estimate.setText("")
         depth_map = getattr(getattr(self.scene, "volume", None), "main_depth", None)
         if depth_map is not None and self.scene.engine == "hd_cloud":
@@ -2547,6 +2559,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         return CameraExportConfig(
             camera_mode=self._active_mode, dolly_fraction=self._dollies[self._dolly_mode],
             motion_profile=self.motion_profile.currentData(), encoder=self.encoder.currentData(),
+            reverse_motion=self.reverse_motion.isChecked() and self._active_mode in NEW_CAMERAS,
             speed_curve=self._speed_curve if self._active_mode in PACED_CAMERAS else (),
             orbit_deg=self._angles[self._angle_mode], focus_xy=self._manual_focus,
             focus_b_xy=self._pan_end if self._active_mode == "galactic_pan" else None,
@@ -2579,7 +2592,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._timing_route.connect(dialog.route_ready)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if camera.camera_mode in PACED_CAMERAS:
-                self._speed_curve = dialog.graph.curve
+                self._speed_curve = dialog.template_curve
             self._set_duration(dialog.duration.value())
             self._schedule_autosave()
             self._refresh_route()
@@ -2620,6 +2633,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         mode = preset.camera_mode if preset.camera_mode in NEW_CAMERAS else "stellar_journey"
         self._set_camera_motion(mode, preset.dolly_fraction, preset.orbit_deg)
         self.motion_profile.setCurrentIndex(0)
+        self.reverse_motion.setChecked(False)
         self._speed_curve = ()
         self._set_duration(preset.duration_sec)
         self._camera_preview = None
@@ -3010,6 +3024,27 @@ class DeepSkyCraftWorkbench(StudioWindow):
             label.setFixedWidth(max(61, label.fontMetrics().horizontalAdvance(label.text()) + 19))
             label.setToolTip(f"{value:g} · 输入数值，按回车确认")
 
+    def _seek_reverse_preview(self) -> None:
+        # The photo is the end frame of an open reversed shot. On project
+        # reopen or a track switch, request the actual frame at the playhead.
+        if (self.control_tabs.currentIndex() == 1 and self.reverse_motion.isChecked()
+                and not self._restoring and self._explore_camera is None
+                and self._playing is None and self._live_cancel is None and self._scene_ready()):
+            camera = self._preview_config()
+            if (camera.reverse_motion and not camera.authored
+                    and self._preview_settings != (camera, self._timeline_fraction())):
+                self._seeking.start()
+
+    def _reverse_changed(self) -> None:
+        self._camera_mode_changed()
+        if self._restoring:
+            return
+        self._cancel_detail_preview()
+        self._camera_preview = self._preview_settings = self._grade_sources = None
+        self._check_filmstrip()
+        if self._scene_ready() and self._explore_camera is None:
+            self._seeking.start()
+
     def _camera_mode_changed(self) -> None:
         if self._legacy_mode is not None and self.camera_mode.currentIndex() >= 0:
             self._legacy_mode = None
@@ -3045,6 +3080,10 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self.focus_hint.setText("点选暗尘与亮云的交界，沿云壁起伏穿行")
         if mode == "starfield_return":
             self.focus_hint.setText("点选回望的主体，靠近后转向，从另一侧拉远")
+        if mode == "crane_rise":
+            self.focus_hint.setText("点选云层边缘，镜头上下越过云脊")
+        if mode == "spiral_dive":
+            self.focus_hint.setText("点选俯冲中心，镜头沿收紧的弧线旋入后回到原位")
         phases = {"starship_voyage": "逼近 → 掠飞 → 滑出", "multi_focus": "依次巡航",
                   "galactic_pan": "靠近首站 → 连续巡礼 → 缓停", "deep_drift": "轻推 → 静漂 → 回到原位",
                   "stellar_journey": "靠近 → 转向 → 抵达",
@@ -3052,15 +3091,21 @@ class DeepSkyCraftWorkbench(StudioWindow):
                   "galaxy_flyby": "侧翼切入 → 掠过亮核 → 滑出",
                   "nebula_canyon": "进入暗带 → 沿壁转向 → 抬升",
                   "starfield_return": "靠近 → 弧形回望 → 拉远",
+                  "crane_rise": "低位切入 → 升越云脊 → 回到原位",
+                  "spiral_dive": "旋入 → 俯冲 → 展开",
                   "cloud_reveal": "接近暗尘 → 绕入云隙 → 亮壁展开",
                   "cloud_immersion": "绕过暗尘 → 掠过云丝 → 进入云层",
                   "cloud_drift": "靠近 → 沿云壁侧移 → 缓停", "cloud_volume": "靠近 → 掠过立体云壁 → 缓停"}
-        self.timeline_middle.setText(phases.get(mode, "镜头中段"))
+        reverse = self.reverse_motion.isChecked() and mode in NEW_CAMERAS
+        if reverse:
+            self.focus_hint.setText("反向运镜沿原路线从尾帧返回首帧，焦点仍按正向路线设置")
+        self.timeline_middle.setText("反向运镜 · 尾帧 → 首帧" if reverse else phases.get(mode, "镜头中段"))
         self.timeline_middle.setVisible(not self.track.enabled_track and self.control_tabs.currentIndex() != 2
                                         and mode in (*DESKTOP_CAMERAS, *NEW_CAMERAS))
         self._update_timeline_label()
         self._sync_actions()
         self._update_focus_status()
+        self._seek_reverse_preview()
 
     def _project_state(self):
         if self.sample_path is None:
@@ -3194,6 +3239,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _restore_camera_settings(self, camera: CameraExportConfig) -> None:
         self._set_camera_motion(camera.camera_mode, camera.dolly_fraction, camera.orbit_deg)
         _select_data(self.motion_profile, camera.motion_profile)
+        self.reverse_motion.setChecked(camera.reverse_motion)
         self._speed_curve = camera.speed_curve
         _select_data(self.encoder, camera.encoder)
         self._manual_focus = camera.focus_xy
@@ -3625,6 +3671,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._update_focus_status()
         self.statusBar().showMessage(f"场景已就绪 · {scene.build_volume_sec:.1f}s")
         self._show_quality()
+        self._seek_reverse_preview()
 
     def _request_preview(self) -> None:
         self._stop_live_preview()
@@ -3739,6 +3786,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _sync_track(self):
         active = self.track.enabled_track
         self.motion_profile.setEnabled(not active and self._active_mode in PACED_CAMERAS)
+        self.reverse_motion.setEnabled(not active and self._active_mode in NEW_CAMERAS)
         self.track_help.setVisible(not self.track.keys)
         self.duration_options.setVisible(not active)
         if hasattr(self, "timing_button"):
@@ -3761,6 +3809,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._refresh_canvas()
             if self.track.enabled_track and self._scene_ready():
                 self._seeking.start()
+            else:
+                self._seek_reverse_preview()
 
     def _locate_key(self, index):
         if 0 <= index < len(self.timeline.markers) and self.timeline.isEnabled():

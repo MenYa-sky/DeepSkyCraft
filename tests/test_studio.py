@@ -79,7 +79,7 @@ def test_new_shots_and_presets_only_offer_current_cameras(studio):
     from deepskycraft.presets import BUILTIN_PRESETS, TARGET_PROFILES
 
     combo = studio.camera_mode
-    assert combo.count() == 7
+    assert combo.count() == 9
     assert {combo.itemData(i) for i in range(combo.count())} == set(NEW_CAMERAS)
     assert studio._camera_config().camera_mode == "stellar_journey"
     assert "远征" in studio.focus_hint.text()
@@ -92,12 +92,69 @@ def test_new_shots_and_presets_only_offer_current_cameras(studio):
     studio._restore_camera_settings(ui.CameraExportConfig("turntable", orbit_deg=360.))
     assert studio._camera_config().orbit_deg == 360.
     combo.setCurrentIndex(combo.findData("galactic_pan"))
-    assert combo.count() == 7 and not combo.placeholderText()
+    assert combo.count() == 9 and not combo.placeholderText()
     assert studio._camera_config().orbit_deg == 30.
     assert studio.preview.multi_focus
     studio._reset_section()
     assert studio._camera_config().camera_mode == "stellar_journey"
     assert not studio.preview.multi_focus
+
+
+def test_reverse_motion_template_track_and_reopen(studio, tmp_path):
+    from deepskycraft.camera_track import ViewKey
+    from deepskycraft.project_io import load_project, save_project
+
+    load_photo(studio, tmp_path)
+    studio._select_camera_mode("crane_rise")
+    studio.reverse_motion.click()
+    assert studio._preview_config().reverse_motion and studio._live_camera_config().reverse_motion
+    assert "反向" in studio.timeline_middle.text()
+    project = save_project(tmp_path/"crane.dscraft", studio._project_state())
+    studio.reverse_motion.click()
+    studio._restore_camera_settings(load_project(project).camera_config)
+    assert studio.reverse_motion.isChecked()
+    keys = (ViewKey((0., 0., 2.4)), ViewKey((0., 0., 2.)))
+    studio.track.set_keys(keys, 30, True)
+    studio._sync_track()
+    assert not studio.reverse_motion.isEnabled() and studio._camera_config().authored
+    studio.track.set_keys((), 30, False)
+    studio._select_camera_mode("elliptical")
+    assert not studio.reverse_motion.isEnabled() and not studio._camera_config().reverse_motion
+
+
+def test_reversed_timing_edits_follow_playback(studio, monkeypatch):
+    from deepskycraft.ui.timing import TimingDialog
+
+    studio._select_camera_mode("stellar_journey")
+    studio._speed_curve = (.3, .7, 1., 1., 1., 1., 1., 1., 1.5)
+    studio.reverse_motion.click()
+
+    def edit(dialog):
+        assert dialog.graph.curve == studio._speed_curve[::-1]
+        dialog.graph.values[:2] = [0., 0.]
+        return ui.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(TimingDialog, "exec", edit)
+    studio._edit_timing()
+    assert studio._camera_config().speed_curve[-2:] == (0., 0.)
+    assert studio._camera_config().speed_curve[0] == .3
+
+
+def test_reverse_project_requests_actual_first_pose(studio, tmp_path, monkeypatch):
+    from deepskycraft.project_io import save_project, load_project
+
+    load_photo(studio, tmp_path)
+    studio._select_camera_mode("stellar_journey")
+    studio.reverse_motion.click()
+    file = save_project(tmp_path/"return.dscraft", studio._project_state())
+    studio._restore_camera_settings(load_project(file).camera_config)
+    studio._seeking.stop()
+    studio._show_step(1)
+    assert not studio._seeking.isActive()
+    monkeypatch.setattr(studio, "_scene_ready", lambda: True)
+    studio._seek_reverse_preview()
+    assert studio.timeline.value() == 0 and studio._seeking.isActive()
+    studio._seeking.stop()
 
 
 def test_starnet_new_source_and_project_settings(studio, tmp_path):

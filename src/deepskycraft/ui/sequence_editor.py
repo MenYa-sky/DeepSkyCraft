@@ -161,8 +161,7 @@ class SequenceEditor(QDialog):
                 if isinstance(shot.source, Path):
                     label = shot.name
                 else:
-                    mode = shot.source.camera_config.camera_mode
-                    label = f"{shot.name}  ·  {workflow.camera_label(mode)}"
+                    label = f"{shot.name}  ·  {workflow.shot_label(shot.source.camera_config)}"
                 effect = seq.TRANSITIONS[shot.transition] if i else "片头"
                 self.entries.addItem(f"{i+1:02}    {label}     /     {effect}")
             self.entries.setCurrentRow(min(idx, len(self.shots)-1))

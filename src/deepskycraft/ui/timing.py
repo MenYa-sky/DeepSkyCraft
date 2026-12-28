@@ -124,7 +124,10 @@ class TimingDialog(QDialog):
         self.note.setObjectName("muted")
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
-        self.graph = SpeedGraph(camera.speed_curve)
+        # The graph follows playback time. Projects store control points in
+        # forward order so the direction switch always reverses the whole shot.
+        self._reverse = camera.reverse_motion and not camera.authored
+        self.graph = SpeedGraph(camera.speed_curve[::-1] if self._reverse else camera.speed_curve)
         self.graph.setEnabled(camera.camera_mode in PACED_CAMERAS)
         self.graph.setVisible(self.graph.isEnabled())
         self.legend = QLabel()
@@ -189,6 +192,11 @@ class TimingDialog(QDialog):
         count()
         advise()
         theme.dark_title_bar(self)
+
+    @property
+    def template_curve(self) -> tuple[float, ...]:
+        curve = self.graph.curve
+        return curve[::-1] if self._reverse else curve
 
     @Slot(object)
     def route_ready(self, path):

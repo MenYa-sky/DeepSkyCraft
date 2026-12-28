@@ -194,7 +194,8 @@ def _scene_frames(scene, camera, count, edge, preview, cancel, flow_edges=(False
         for tick in np.linspace(0., path.num_frames-1, count):
             p.check_cancelled(cancel)
             pose = p._pose_at_tick(path, tick)
-            exposure = p._exposure_config(config, path, tick, mode == 'cloud_immersion', paced_motion=camera.paced)
+            exposure = p._exposure_config(config, path, tick, mode == 'cloud_immersion',
+                                          paced_motion=camera.paced, reverse_motion=camera.reverse_motion)
             yield p._preview_sample(renderer, exposure, pose, focus, camera, None, cancel)
 
 

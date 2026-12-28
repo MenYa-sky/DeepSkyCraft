@@ -45,6 +45,7 @@ def test_passage_respects_edited_geometry_and_other_targets():
     first = p._scene_for_camera(scene, mode)
     assert first.volume is not v
     assert p._scene_for_camera(scene, "orbit_reveal") is first
+    assert p._scene_for_camera(scene, "crane_rise") is first
     assert p._scene_for_camera(scene, "galaxy_flyby") is scene
     for changed in (replace(scene, local_edits=(object(),)), replace(scene, depth_input=v.main_depth),
                     replace(scene, thickness_input=v.main_thickness), replace(scene, resolved_target_type="reflection"),

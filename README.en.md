@@ -43,13 +43,13 @@
 
 **How depth is estimated.** ASTAP solves the star field. Stars with reliable catalog matches use distances from Gaia DR3 or Hipparcos. Other stars use estimated depths. Cloud geometry, hidden structures and lighting are inferred from a single photograph. Stellar distances alone cannot establish where each dust filament lies relative to the stars.
 
-**Web and video.** All seven built-in camera paths support web export with HD Clouds. Custom viewpoint tracks and some older project paths are limited to desktop preview and video. Disable custom tracks and select a built-in path for web export.
+**Web and video.** All nine built-in camera paths support web export with HD Clouds. Custom viewpoint tracks and some older project paths are limited to desktop preview and video. Disable custom tracks and select a built-in path for web export.
 
 **Wide fields.** With catalogs enabled, the solver can use tiled or wide-field queries, refine stellar centers and remove duplicate matches. Cached results remain available offline. After setup, run `python scripts/benchmark_catalog.py` to compare single-star and batch distance estimates offline.
 
 **Inspect stars.** Choose cached, standard or deep catalog lookup. Overlay the source photo and select a star to inspect its ID, distance and confidence. See [setup and licensing](./docs/使用指南.md#使用-starnet2-去星) for the optional portable StarNet2 CLI.
 
-**Plan a shot.** Open the NGC 7000 sample, choose **星云峡谷** (Nebula Canyon) and pick a dust lane. After building the scene, try the suggested duration or adjust the nine speed controls. The [guide](./docs/使用指南.md) covers all seven new camera paths.
+**Plan a shot.** Open the NGC 7000 sample, choose **星云峡谷** (Nebula Canyon) and pick a dust lane. After building the scene, try the suggested duration or adjust the nine speed controls. Enable **反向运镜** (Reverse motion) to follow the same path backwards. The [guide](./docs/使用指南.md) covers all nine camera paths, including Crane Rise and Spiral Dive.
 
 **Preview motion.** Choose a 24 or 30 fps preview target. Inspect faint stars and cloud detail in HD Cloud mode. Video export uses software H.264 by default, with optional NVIDIA NVENC on supported systems.
 

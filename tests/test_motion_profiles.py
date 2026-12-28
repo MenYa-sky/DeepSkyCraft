@@ -6,7 +6,7 @@ import pytest
 
 from deepskycraft.camera_paths import build_camera_template, pose_stays_within_frustum
 from deepskycraft.contracts import StarField, default_camera_z
-from deepskycraft.motion import MOTION_PROFILES, NEW_CAMERAS
+from deepskycraft.motion import LOOP_CAMERAS, MOTION_PROFILES, NEW_CAMERAS
 from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig
 from deepskycraft.project_io import ProjectState, load_project, save_project
 
@@ -53,7 +53,7 @@ def test_forward_and_loop_endpoints_and_safe_geometry(name, profile):
                                  motion_profile=profile)
     poses = path.poses
     assert len(poses) == 121 and poses[0].eye == (0., 0., default_camera_z())
-    assert (poses[0] == poses[-1]) == (name == 'deep_drift' or profile == 'loop')
+    assert (poses[0] == poses[-1]) == (name in ('deep_drift', *LOOP_CAMERAS) or profile == 'loop')
     assert all(pose_stays_within_frustum(p, 1.5, low, high, .02, ray_aligned_home_z=default_camera_z())
                for p in poses)
     steps = np.linalg.norm(np.diff([p.eye for p in poses], axis=0), axis=1)

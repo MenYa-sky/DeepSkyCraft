@@ -12,6 +12,7 @@ CAMERA_LABELS = {
     "stellar_journey": "星际远征", "galactic_pan": "银河巡礼", "deep_drift": "深空静漂",
     "orbit_reveal": "环绕揭幕", "galaxy_flyby": "星系掠飞", "nebula_canyon": "星云峡谷",
     "starfield_return": "回望星海",
+    "crane_rise": "云海升镜", "spiral_dive": "螺旋俯冲",
 }
 
 # Saved projects keep their original paths without putting retired modes back in the picker.
@@ -41,6 +42,12 @@ def preset_camera(camera: CameraExportConfig) -> CameraExportConfig:
     return replace(camera, camera_mode=replacement,
                    dolly_fraction=min(camera.dolly_fraction, .60),
                    orbit_deg=min(camera.orbit_deg, 30.) if camera.orbit_deg is not None else None)
+
+
+def shot_label(camera: CameraExportConfig) -> str:
+    if camera.authored:
+        return f"自由运镜 · {len(camera.view_keys)} 个机位"
+    return camera_label(camera.camera_mode) + (" · 反向" if camera.reverse_motion else "")
 
 
 def camera_label(mode: str) -> str:

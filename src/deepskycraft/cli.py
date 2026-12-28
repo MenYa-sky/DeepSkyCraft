@@ -90,7 +90,8 @@ def _camera_config(args):
     return CameraExportConfig(
         args.camera, args.dolly, orbit, args.focus, args.duration, args.fps, args.width, args.out_dir,
         focus_b_xy=args.focus_b, aspect_preset=args.aspect, also_export_1080p=getattr(args, "also_1080p", False),
-        motion_profile=args.motion_profile, encoder=getattr(args, "encoder", "libx264"),
+        motion_profile=args.motion_profile, reverse_motion=args.reverse_motion,
+        encoder=getattr(args, "encoder", "libx264"),
         speed_curve=tuple(getattr(args, "speed_curve", None) or ()),
     )
 
@@ -111,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         # Only advertise current shots. Existing scripts can still request their original paths.
         command.add_argument("--camera", choices=(*templates, "cinematic", "interstellar"),
                              default="stellar_journey", metavar="{" + ",".join(NEW_CAMERAS) + "}")
+        command.add_argument("--reverse-motion", action="store_true", help="Reverse the selected studio shot")
         command.add_argument("--motion-profile", choices=MOTION_PROFILES, default="auto",
                              help="Motion timing for adjustable templates (e.g. stellar_journey, nebula_canyon)")
         command.add_argument("--speed-curve", type=float, nargs=9,
@@ -143,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
         if argv[i] in ("--focus", "--focus-b") and argv[i + 1].startswith("-") and "," in argv[i + 1]:
             argv[i:i + 2] = [f"{argv[i]}={argv[i + 1]}"]
     args = parser.parse_args(argv)
+    if getattr(args, "reverse_motion", False) and args.camera not in NEW_CAMERAS:
+        parser.error("--reverse-motion 仅适用于当前工作台运镜模板")
     if args.command in ("render", "export-web", "export-gallery") and args.camera not in PACED_CAMERAS:
         if args.motion_profile != "auto" or args.speed_curve is not None:
             parser.error(f"镜头 {args.camera} 使用固定节奏，不支持 --motion-profile 或 --speed-curve。"

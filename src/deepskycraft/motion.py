@@ -11,7 +11,8 @@ from .contracts import CameraPose, StarField
 
 ADVANCED_CAMERAS = ("orbit_reveal", "galaxy_flyby", "nebula_canyon", "starfield_return")
 ONE_WAY_CAMERAS = ("stellar_journey", "galactic_pan", *ADVANCED_CAMERAS)
-NEW_CAMERAS = (*ONE_WAY_CAMERAS, "deep_drift")
+LOOP_CAMERAS = ("crane_rise", "spiral_dive")
+NEW_CAMERAS = (*ONE_WAY_CAMERAS, "deep_drift", *LOOP_CAMERAS)
 PACED_CAMERAS = (*NEW_CAMERAS, "elliptical", "cinematic", "push_in", "s_glide",
                  "breathe", "dual_focus", "multi_focus")
 MOTION_PROFILES = ("auto", "gentle", "cinematic", "accelerate", "brake", "cruise", "loop")
@@ -194,7 +195,8 @@ def motion_times(poses: list[CameraPose], aspect: float, stars: StarField | None
     if profile == "auto":
         profile = {"stellar_journey": "cinematic", "galactic_pan": "cruise", "deep_drift": "gentle",
                    "orbit_reveal": "cinematic", "galaxy_flyby": "cruise",
-                   "nebula_canyon": "cruise", "starfield_return": "cinematic"}[mode]
+                   "nebula_canyon": "cruise", "starfield_return": "cinematic",
+                   "crane_rise": "cruise", "spiral_dive": "gentle"}[mode]
     cost = _screen_cost(poses, aspect, stars)
     t = np.linspace(0., 1., frames)
     if cost.mean() < 1e-12:

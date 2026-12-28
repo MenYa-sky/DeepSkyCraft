@@ -49,7 +49,7 @@ def test_cinematic_templates_close_exactly_and_keep_all_four_corners(ray_aligned
             pose, aspect, lower, upper, margin, ray_aligned_home_z=camera_z if ray_aligned else None,
         ) for pose in path.poses)
     trajectories = {tuple(pose.eye for pose in path.poses) for path in paths.values()}
-    assert len(trajectories) == 6
+    assert len(trajectories) == 8
     assert min(p.eye[2] for p in paths["breathe"].poses) > min(p.eye[2] for p in paths["push_in"].poses)
     assert paths["elliptical"].poses == build_safe_cinematic_path(**opts).poses
     assert paths["elliptical"].poses == build_camera_template("cinematic", **opts).poses
