@@ -21,6 +21,7 @@ from PIL import Image
 
 from ._env import setting
 from .camera_track import MAX_KEYS, ViewKey, compile_track, duration as track_duration, preview_indices
+from .motion import ADVANCED_CAMERAS, MOTION_PROFILES, ONE_WAY_CAMERAS, paced, stabilize_estimates, warp_time
 from .astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache, MatchEvidence,
     _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_gaia_footprint, query_hipparcos_cone,
@@ -40,6 +41,8 @@ from .camera_paths import (
     build_starship_voyage_path,
     default_starship_orbit_deg,
     estimate_luminous_focus,
+    estimate_galaxy_axis,
+    estimate_shadow_side,
     estimate_salient_focus,
     estimate_secondary_focus,
     _poses_within_frustum,
@@ -148,12 +151,29 @@ class CameraExportConfig:
     view_keys: tuple[ViewKey, ...] = ()
     use_track: bool = True
     template_duration_sec: float | None = None
+    motion_profile: str = "auto"
+    speed_curve: tuple[float, ...] = ()
+
+    @property
+    def paced(self) -> bool:
+        return not self.authored and paced(self.camera_mode, self.motion_profile)
+
+    @property
+    def one_way(self) -> bool:
+        """Only reverse open template paths when repeating playback."""
+        return not self.authored and self.camera_mode in ONE_WAY_CAMERAS and self.motion_profile != "loop"
 
     @property
     def authored(self) -> bool:
         return self.use_track and len(self.view_keys) >= 2
 
     def __post_init__(self) -> None:
+        if self.motion_profile not in MOTION_PROFILES:
+            raise ValueError("无效的运镜节奏")
+        if not isinstance(self.speed_curve, tuple):
+            raise ValueError("无效的速度曲线")
+        if self.speed_curve:
+            warp_time(0., self.speed_curve)
         if self.camera_mode == "starship_voyage":
             if self.orbit_deg is not None and not STARSHIP_ORBIT_RANGE[0] <= self.orbit_deg <= STARSHIP_ORBIT_RANGE[1]:
                 raise ValueError("Starship sweep must be in [15, 60] degrees")
@@ -225,6 +245,8 @@ class PreparedVolumeScene:
     _immersion_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
     _detail_source: PhotoSource | None = field(default=None, repr=False, compare=False)
     _track_plan: tuple | None = field(default=None, init=False, repr=False, compare=False)
+    _motion_plan: tuple | None = field(default=None, init=False, repr=False, compare=False)
+    _paced_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
     _reveal_plan: tuple[tuple, RevealPlan] | None = field(default=None, init=False, repr=False, compare=False)
     _starship_preview_cached: tuple[int, PreparedVolumeScene] | None = field(
         default=None, init=False, repr=False, compare=False,
@@ -259,7 +281,7 @@ class PreparedVolumeScene:
             return self._reveal_focus
         if camera_mode in CLOUD_CAMERAS:
             return self._drift_composition[0]
-        return self._starship_focus if camera_mode == "starship_voyage" else self.auto_focus_xy
+        return self._starship_focus if camera_mode in ("starship_voyage", "galaxy_flyby") else self.auto_focus_xy
 
     @property
     def _starship_scene(self) -> PreparedVolumeScene:
@@ -904,8 +926,11 @@ def render_camera_route(scene: PreparedVolumeScene, camera: CameraExportConfig, 
     cv2.circle(result, points[0], 4, (95, 248, 157), -1, cv2.LINE_AA)
     cv2.circle(result, points[-1], 7, (255, 183, 105), 2, cv2.LINE_AA)
     foci = (focus,)
-    if camera.camera_mode == "multi_focus":
-        foci = resolve_focus_points(camera.focus_points, scene.auto_focus_xy, scene.auto_focus_b_xy, scene.aspect)
+    if camera.camera_mode in ("multi_focus", "galactic_pan"):
+        pan = camera.camera_mode == "galactic_pan" and not camera.focus_points
+        first = focus if pan else scene.auto_focus_xy
+        second = (camera.focus_b_xy if pan else None) or scene.auto_focus_b_xy
+        foci = resolve_focus_points(camera.focus_points, first, second, scene.aspect)
     for index, xy in enumerate(foci, 1):
         x, y = project(xy)
         cv2.drawMarker(result, (x, y), (255, 240, 160), cv2.MARKER_CROSS, 15, 2)
@@ -940,15 +965,17 @@ def render_auxiliary_view(scene: PreparedVolumeScene, view_kind: str, *, star_fi
 
 def build_camera_path_for_scene(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, *, cancel_event: threading.Event | None = None,
+    flow_edges: tuple[bool, bool] = (False, False),
 ) -> tuple[CameraPath, tuple[float, float]]:
     """Resolve the focus and use the video aspect, including even-pixel rounding."""
     width, height = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
-    return _build_camera_path(scene, cam_cfg, width / height, cancel_event=cancel_event)
+    return _build_camera_path(scene, cam_cfg, width / height, cancel_event=cancel_event, flow_edges=flow_edges)
 
 
 def _build_camera_path(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, aspect: float, *,
     pullback_scale: float | None = None, cancel_event: threading.Event | None = None,
+    flow_edges: tuple[bool, bool] = (False, False),
 ) -> tuple[CameraPath, tuple[float, float]]:
     if not math.isfinite(cam_cfg.duration_sec) or cam_cfg.duration_sec <= 0 or cam_cfg.fps < 1:
         raise ValueError("duration_sec and fps must be positive")
@@ -973,8 +1000,11 @@ def _build_camera_path(
         object.__setattr__(scene, "_track_plan", (key, path))
         return path, focus
     points = cam_cfg.focus_points
-    if cam_cfg.camera_mode == "multi_focus":
-        points = resolve_focus_points(points, scene.auto_focus_xy, scene.auto_focus_b_xy, scene.aspect)
+    if cam_cfg.camera_mode in ("multi_focus", "galactic_pan"):
+        first, second = scene.auto_focus_xy, scene.auto_focus_b_xy
+        if cam_cfg.camera_mode == "galactic_pan" and not points:
+            first, second = focus, cam_cfg.focus_b_xy or second
+        points = resolve_focus_points(points, first, second, scene.aspect)
         focus = points[0]
     common = dict(num_frames=count, fps=cam_cfg.fps, fov_y_deg=volume.fov_y_deg, focus_xy=focus)
     _, framing_scale = _crop_fractions(scene.aspect, aspect)
@@ -1030,8 +1060,25 @@ def _build_camera_path(
     elif cam_cfg.camera_mode in (*CAMERA_TEMPLATES, "cinematic"):
         focus_b = scene.auto_focus_b_xy if cam_cfg.focus_b_xy is None else cam_cfg.focus_b_xy
         hd = isinstance(volume, HdNebulaCloud)
+        key = (cam_cfg.camera_mode, cam_cfg.motion_profile, cam_cfg.speed_curve, flow_edges, count, cam_cfg.fps, aspect, cam_cfg.aspect_preset,
+               cam_cfg.dolly_fraction, cam_cfg.orbit_deg, focus, focus_b, points, cam_cfg.focus_arc_bows)
+        cached = scene._motion_plan
+        if cam_cfg.paced and cached is not None and cached[0] == key:
+            return cached[1], focus
+        shot_axis, pivot_depth = (1., 0.), 0.
+        if cam_cfg.camera_mode in ADVANCED_CAMERAS:
+            if scene.starless_working is not None:
+                shot_axis = (estimate_galaxy_axis(scene.starless_working) if cam_cfg.camera_mode == "galaxy_flyby"
+                             else estimate_shadow_side(scene.starless_working, focus))
+            if hd:
+                h, w = volume.main_depth.shape
+                x = int(np.clip((1 + focus[0]/volume.aspect)*w/2, 0, w-1))
+                y = int(np.clip((1 - focus[1])*h/2, 0, h-1))
+                pivot_depth = float(np.median(volume.main_depth[max(0, y-2):y+3, max(0, x-2):x+3]))
         path = build_camera_template(
             cam_cfg.camera_mode,
+            shot_axis=shot_axis, pivot_depth=pivot_depth, flow_edges=flow_edges,
+            motion_profile=cam_cfg.motion_profile, stars=scene.stars, speed_curve=cam_cfg.speed_curve,
             **common, aspect=aspect, dolly_fraction=cam_cfg.dolly_fraction, orbit_x_deg=cam_cfg.orbit_deg,
             focus_b_xy=focus_b, focus_points=points, focus_aspect=scene.aspect, focus_arc_bows=cam_cfg.focus_arc_bows,
             sweep_deg=cam_cfg.orbit_deg, pullback_scale=pullback_scale,
@@ -1041,6 +1088,9 @@ def _build_camera_path(
                 cam_cfg.aspect_preset != "original" or cam_cfg.camera_mode not in ("cinematic", "elliptical")
             ) else None,
         )
+        if cam_cfg.paced:
+            check_cancelled(cancel_event)
+            object.__setattr__(scene, "_motion_plan", (key, path))
     elif cam_cfg.camera_mode == "interstellar":
         path = build_interstellar_flythrough_path(
             **common, penetration_fraction=cam_cfg.dolly_fraction, look_yaw_deg=cam_cfg.orbit_deg,
@@ -1215,6 +1265,25 @@ def _camera_orbit_deg(scene: PreparedVolumeScene, config: CameraExportConfig) ->
     return default_starship_orbit_deg(scene.resolved_target_type)
 
 
+def _paced_scene(scene: PreparedVolumeScene) -> PreparedVolumeScene:
+    """Keep photographic cutouts, diffraction rays and point sources on the same rays."""
+    if scene.engine != "hd_cloud" or not scene.stars.count:
+        return scene
+    if scene._paced_cached is not None:
+        return scene._paced_cached
+    stars = stabilize_estimates(scene.stars, default_camera_z(scene.volume.fov_y_deg), scene.evidence)
+    if stars is scene.stars:
+        return scene
+    sprites = scene.sprites
+    if sprites is not None:
+        idx = sprites.star_indices
+        scale = stars.radii[idx] / scene.stars.radii[idx]
+        sprites = replace(sprites, positions=stars.positions[idx], half_sizes=sprites.half_sizes * scale)
+    result = replace(scene, stars=stars, sprites=sprites)
+    object.__setattr__(scene, "_paced_cached", result)
+    return result
+
+
 def _camera_stars(scene: PreparedVolumeScene, camera_mode: str) -> StarField:
     if camera_mode == "interstellar" or (camera_mode == "turntable" and scene.engine == "volume_r5"):
         return augment_surrounding_starfield(
@@ -1251,7 +1320,7 @@ def _preview_sample(renderer, config, pose, focus, camera, sources, cancel_event
     """Sample one pose. Interactive grading reuses the GPU upload and defers RGB work."""
     frame = renderer.render_frame(pose, config)
     check_cancelled(cancel_event)
-    moving = camera.camera_mode in ("dual_focus", "multi_focus")
+    moving = camera.camera_mode in ("dual_focus", "multi_focus", "galactic_pan")
     if sources is None:
         return _grade_frame(frame, camera.post_process, focus, pose, moving)
     before = frame
@@ -1281,6 +1350,8 @@ def _render_preview_with_pose(
     index = round(progress_t * (path.num_frames - 1))
     pose = path.poses[index]
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
+    if cam_cfg.paced:
+        scene = _paced_scene(scene)
     stars = _camera_stars(scene, cam_cfg.camera_mode)
     def upload():
         return preview_renderer(scene, stars, width, height, lightweight=False,
@@ -1393,6 +1464,8 @@ def _render_preview_sequence(
     if on_progress:
         on_progress(0, count, "lighting" if cam_cfg.camera_mode in REVEAL_CAMERAS else "upload")
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event, preview_edge=None if cam_cfg.authored else preview_width)
+    if cam_cfg.paced:
+        scene = _paced_scene(scene)
     check_cancelled(cancel_event)
     if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
         on_progress(0, count, "upload")
@@ -1607,6 +1680,8 @@ def export_scene_video(
     if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
         on_progress(0, path.num_frames, "lighting")
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
+    if cam_cfg.paced:
+        scene = _paced_scene(scene)
     starship = cam_cfg.camera_mode == "starship_voyage"
     multiplane = isinstance(scene.volume, MultiplaneNebulaCloud)
     master_name = f"{scene.sample_name}_flythrough.mp4"
@@ -1627,13 +1702,14 @@ def export_scene_video(
         out_dir, scene.sample_name, reference, scene.volume, _camera_stars(scene, cam_cfg.camera_mode), path,
         center_peak_crop=cam_cfg.camera_mode != "turntable",
         native_photometry=scene._native_photometry, sprites=scene.sprites, on_progress=on_progress,
-        post_process=cam_cfg.post_process, focus_xy=focus, dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus"),
+        post_process=cam_cfg.post_process, focus_xy=focus,
+        dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus", "galactic_pan"),
         starship=starship, photo_star_count=scene.photo_star_count,
         cancel_event=cancel_event,
     )
     metrics.update(
         camera_mode=cam_cfg.camera_mode, dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=_camera_orbit_deg(scene, cam_cfg),
-        aspect_preset=cam_cfg.aspect_preset,
+        aspect_preset=cam_cfg.aspect_preset, motion_profile=cam_cfg.motion_profile, paced_motion=cam_cfg.paced,
         engine=scene.engine, resolved_volume_mode=(scene.engine if isinstance(scene.volume, (HdNebulaCloud, MultiplaneNebulaCloud))
                                                   else scene.volume.mode),
         focus_xy=focus, wcs_solver=scene.wcs_solver,

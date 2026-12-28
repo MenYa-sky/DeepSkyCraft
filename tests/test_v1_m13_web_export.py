@@ -106,6 +106,18 @@ def test_multi_focus_metadata(scene, tmp_path, tour):
         assert np.ptp(np.asarray(data["tour_poses"])[:, 4]) > 0.1
 
 
+@pytest.mark.parametrize("mode", ["orbit_reveal", "galaxy_flyby", "nebula_canyon", "starfield_return"])
+@pytest.mark.parametrize("profile", ["auto", "loop"])
+def test_advanced_tour_only_reverses_open_shots(scene, tmp_path, mode, profile):
+    camera = CameraExportConfig(camera_mode=mode, motion_profile=profile)
+    export_web_bundle(scene, camera, tmp_path)
+    data = json.loads((tmp_path / "scene.json").read_text("utf-8"))
+    assert data["reverse_tour"] == (profile == "auto")
+    poses = np.array(data["tour_poses"])[:, 1:]
+    assert np.isfinite(poses).all()
+    assert np.allclose(poses[0], poses[-1]) == (profile == "loop")
+
+
 def test_retry_without_sprites_or_tour(scene, tmp_path):
     export_web_bundle(scene, CameraExportConfig(), tmp_path)
     previous = (tmp_path / "scene.json").read_bytes()

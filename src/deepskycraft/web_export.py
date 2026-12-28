@@ -24,7 +24,7 @@ from .contracts import default_camera_z
 from .hd_cloud import _OVERSCAN
 from .pipeline import (
     CameraExportConfig, PreparedVolumeScene, Progress, _camera_stars, _check_video_output_dir,
-    _rgb8, build_camera_path_for_scene,
+    _paced_scene, _rgb8, build_camera_path_for_scene,
 )
 from .renderers.wgpu_hd_cloud_renderer import _slices
 from .video_export import resolve_output_dimensions
@@ -109,8 +109,9 @@ def _tour(scene, camera, enabled):
         raise ValueError("云间漫游、云体穿行、穿云追光和沉浸穿云仅支持桌面预览与视频，请切换镜头后再导出网页")
     if not enabled:
         focus = camera.focus_xy or scene.default_camera_focus(camera.camera_mode)
-        if camera.camera_mode == "multi_focus":
-            focus = resolve_focus_points(camera.focus_points, scene.auto_focus_xy, scene.auto_focus_b_xy, scene.aspect)[0]
+        if camera.camera_mode in ("multi_focus", "galactic_pan"):
+            first = focus if camera.camera_mode == "galactic_pan" else scene.auto_focus_xy
+            focus = resolve_focus_points(camera.focus_points, first, scene.auto_focus_b_xy, scene.aspect)[0]
         return [], focus
     path, focus = build_camera_path_for_scene(scene, camera)
     # Uniform time samples, including both ends of the authored loop.
@@ -133,6 +134,8 @@ def _write_scene(scene, cam_cfg, stage, cfg, progress, *, gallery=False):
     cloud = scene.volume
     w, h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     poses, focus = _tour(scene, cam_cfg, cfg.include_auto_tour)
+    if cam_cfg.paced:
+        scene = _paced_scene(scene)
     layers = (("underlay.webp", cloud.underlay_rgb), ("dust.webp" if gallery else "dust.png", cloud.dust_transmittance),
               ("foreground.webp", cloud.foreground_rgb),
               ("alpha.webp" if gallery else "foreground_alpha.png", cloud.foreground_alpha))
@@ -168,7 +171,8 @@ def _write_scene(scene, cam_cfg, stage, cfg, progress, *, gallery=False):
                     post_process={k: getattr(cam_cfg.post_process, k) for k in
                                   ("exposure", "contrast", "saturation", "temperature", "dof_strength",
                                    "closeup_sharpen", "micro_filament")},
-                    focus_xy=tuple(map(float, focus)), moving_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus"),
+                    focus_xy=tuple(map(float, focus)), moving_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus", "galactic_pan"),
+                    reverse_tour=cam_cfg.one_way,
                     tour_poses=poses, tour_aspect=w / h, tour_duration_sec=cam_cfg.duration_sec,
                     stars_layout=layout, slice_profiles={
                         name: np.concatenate((_slices(main, False), _slices(front, True))).tolist()

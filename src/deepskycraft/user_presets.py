@@ -14,7 +14,7 @@ from .project_io import ProjectState, _validate_settings, atomic_write_json
 _SCENE_FIELDS = ("engine", "volume_mode", "grid_long_edge", "depth_slices", "depth_range",
                  "cloud_thickness", "depth_samples", "seed", "use_gaia", "prefer_starnet", "cavity_mode", "catalog_mode")
 _CAMERA_FIELDS = ("camera_mode", "dolly_fraction", "orbit_deg", "duration_sec", "fps", "aspect_preset",
-                  "post_process")
+                  "post_process", "motion_profile", "speed_curve")
 _KINDS = ("reconstruction", "camera")
 
 
@@ -70,7 +70,9 @@ class UserPresets:
             # Presets created before cavity support left this choice up to the current scene.
             settings = {"cavity_mode": scene.cavity_mode, "catalog_mode": scene.catalog_mode, **entry["scene"]}
             scene = replace(scene, **{k: settings[k] for k in _SCENE_FIELDS})
-        camera = {k: entry["camera"][k] for k in _CAMERA_FIELDS}
+        saved = {"motion_profile": "auto", "speed_curve": (), **entry["camera"]}
+        camera = {k: saved[k] for k in _CAMERA_FIELDS}
+        camera["speed_curve"] = tuple(camera["speed_curve"])
         camera["post_process"] = PostProcessConfig(**camera["post_process"])
         result = ProjectState(scene, replace(state.camera_config, **camera))
         _validate_settings(result)

@@ -1338,8 +1338,9 @@ async function start() {
             }
             if (!safe()) camera=fit(home());
             if (auto) {
-                elapsed=(elapsed+dt)%scene.tour_duration_sec;
-                const requested=fit(tourAt(scene,elapsed/scene.tour_duration_sec));
+                elapsed=(elapsed+dt)%(scene.tour_duration_sec*(scene.reverse_tour ? 2 : 1));
+                const fraction=elapsed/scene.tour_duration_sec;
+                const requested=fit(tourAt(scene,fraction>1 ? 2-fraction : fraction));
                 // Some cinematic paths pass through the foreground. Stop at the
                 // last covered view while safety is enabled, including on resize.
                 if (!$("safe").checked || insideBounds(scene,requested)) camera=requested;

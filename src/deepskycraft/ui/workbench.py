@@ -26,7 +26,9 @@ from . import theme, workflow
 from .._env import setting
 from ..star_separation import find_starnet_cli
 from .track_editor import TrackEditor
+from .timing import TimingDialog
 from ..camera_track import ViewKey, key_frames, duration as track_duration, preview_indices
+from ..motion import NEW_CAMERAS, PACED_CAMERAS
 from .studio_window import CanvasLegend, StudioWindow, TaskProgress, TitleBar
 from .startup import Opening, application_icon
 from .studio_widgets import (
@@ -137,6 +139,7 @@ class FocusPreviewWidget(QLabel):
         self.focus_b_xy: tuple[float, float] | None = None
         self.dual_focus = False
         self.multi_focus = False
+        self.explicit_stops = 0
         self.focus_points: tuple[tuple[float, float], ...] = ()
         self.selected_point = -1
         self.focus_arc_bows: tuple[float, ...] = ()
@@ -391,6 +394,12 @@ class FocusPreviewWidget(QLabel):
                     self.marker_dragged.emit(index, *self._foci()[index])
                 else:
                     self.bows_edited.emit(self.focus_arc_bows)
+            elif kind == "focus" and self.multi_focus and index >= self.explicit_stops:
+                # A click near a suggested stop selects the clicked position.
+                # Dragging a handle still edits the displayed itinerary.
+                focus = self._plane_position(self.image_rect(), event.position(), allow_outside=False)
+                if focus is not None:
+                    self.focus_picked.emit(*focus)
             self._drag = None
             event.accept()
             return
@@ -627,6 +636,7 @@ class _LivePreview:
 class DeepSkyCraftWorkbench(StudioWindow):
     _flight_ready = Signal(object, object, object)
     _sample_ready = Signal(object, object, int, object)
+    _timing_route = Signal(object)
     _batch_update = Signal(int, int, object, str, str)
 
     def __init__(self, *, cache_root: Path | None = None, preset_path: Path | None = None) -> None:
@@ -716,11 +726,13 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._gpu_name = ""
         self._batch_update.connect(self._batch_progress)
         self._manual_focus: tuple[float, float] | None = None
+        self._pan_end: tuple[float, float] | None = None
         self._input_aspect = 1.0
         self._output_dir = _ROOT / CameraExportConfig().out_dir
         self._project_path: Path | None = None
         self._scene_defaults = VolumeSceneConfig(Path(), discover_sample_layers=False)
         self._durations = _DURATIONS
+        self._speed_curve = ()
         self._fps = _FPS
         self._job: _Job | None = None
         self._receive_result: Callable[[object], None] | None = None
@@ -800,12 +812,13 @@ class DeepSkyCraftWorkbench(StudioWindow):
         for widget in (*self._grade_sliders, self.dolly, self.orbit, self.duration,
                        self.custom_width, self.custom_height):
             widget.valueChanged.connect(self._schedule_autosave)
-        for widget in (self.aspect_preset, self.output_width, self.camera_mode):
+        for widget in (self.aspect_preset, self.output_width, self.camera_mode, self.motion_profile):
             widget.currentIndexChanged.connect(self._schedule_autosave)
         self.also_export_1080p.toggled.connect(self._schedule_autosave)
         for widget in (self.dolly, self.orbit, self.duration):
             widget.valueChanged.connect(self._refresh_route)
         self.camera_mode.currentIndexChanged.connect(self._refresh_route)
+        self.motion_profile.currentIndexChanged.connect(self._refresh_route)
         self.control_tabs.currentChanged.connect(self._tab_changed)
         self._update_crop_overlay()
         self._show_step(0)
@@ -1097,6 +1110,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _route_ready(self, result) -> None:
         if self._route_current():
             self._route_result = result
+            self._timing_route.emit(result[0])
             if self.camera_mode.currentData() in REVEAL_CAMERAS:
                 self._warm_timer.start()
             self.route_plot.set_path(result[0])
@@ -1650,6 +1664,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.play_preview_button.setFixedSize(32, 32)
         self.play_preview_button.clicked.connect(self._toggle_live_preview)
         self.loop_button = button_icon("repeat", "循环播放", checkable=True)
+        self.loop_button.setToolTip("循环预览时单程镜头会原路返回。导出往返视频请在运镜节奏中选无缝循环。")
         self.loop_button.setChecked(True)
         self.speed = _combo([(f"{value:g}×", value) for value in (.25, .5, 1., 1.5, 2.)], 2)
         self.speed.setObjectName("speed")
@@ -1806,7 +1821,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         step = self.control_tabs.currentIndex()
         self.transport.setVisible(step != 0 and self._explore_camera is None)
         self.timeline_middle.setVisible(step != 2 and not self.track.enabled_track
-                                        and self.camera_mode.currentData() in DESKTOP_CAMERAS)
+                                        and self.camera_mode.currentData() in (*DESKTOP_CAMERAS, *NEW_CAMERAS))
 
     def _scene_ready(self):
         return self.scene is not None and self._built_cfg == self._scene_config()
@@ -2072,6 +2087,13 @@ class DeepSkyCraftWorkbench(StudioWindow):
             ("深邃直推", "push_in"),
             ("轻柔呼吸视差", "breathe"),
             ("多点巡航", "multi_focus"),
+            ("星际远征", "stellar_journey"),
+            ("银河巡礼", "galactic_pan"),
+            ("深空静漂", "deep_drift"),
+            ("环绕揭幕", "orbit_reveal"),
+            ("星系掠飞", "galaxy_flyby"),
+            ("星云峡谷", "nebula_canyon"),
+            ("回望星海", "starfield_return"),
         ], selected=1)
         self.camera_mode.setObjectName("motion")
         self.camera_mode.setAccessibleName("镜头类型")
@@ -2092,11 +2114,20 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.orbit.valueChanged.connect(self._orbit_changed)
         self.duration.valueChanged.connect(self._update_timeline_duration)
         self.camera_mode.currentIndexChanged.connect(self._camera_mode_changed)
+        self.motion_profile = _combo([
+            ("模板默认", "auto"), ("舒缓漂移", "gentle"), ("电影推进", "cinematic"),
+            ("加速穿越", "accelerate"), ("掠飞减速", "brake"), ("连续巡航", "cruise"),
+            ("无缝循环", "loop"),
+        ])
+        self.motion_profile.setAccessibleName("运镜节奏")
+        self.motion_profile.setToolTip("旧镜头选模板默认可复现原有节奏。新镜头会按恒星在画面中的移动速度调节节奏。")
+        self.motion_profile.currentIndexChanged.connect(lambda: self._stop_live_preview())
         self.reset_focus_button = QPushButton("自动选择")
         self.reset_focus_button.clicked.connect(self._reset_focus)
         self.focus_hint = QLabel("点击预览图设置焦点")
         self.focus_hint.setObjectName("muted")
         camera.addRow(self.camera_mode)
+        camera.addRow("运镜节奏", self.motion_profile)
         camera.addRow(self.route_plot)
         self.track = TrackEditor()
         self.track.changed.connect(self._track_changed)
@@ -2120,6 +2151,10 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.duration_options.select(self.duration.value())
         self.duration_options.selected.connect(self.duration.setValue)
         camera.addRow(self.duration_options)
+        self.timing_button = QPushButton("自定义时长与速度曲线")
+        self.timing_button.setToolTip("根据当前镜头路线推荐片长，或手动设置时长和速度")
+        self.timing_button.clicked.connect(self._edit_timing)
+        camera.addRow(self.timing_button)
         self.aspect_preset = _combo(list(zip(
             ("原图比例", "16:9 横屏", "9:16 竖屏", "1:1 方形", "21:9 (超宽银幕)"), ASPECT_PRESETS, strict=True,
         )))
@@ -2481,7 +2516,10 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _camera_config(self) -> CameraExportConfig:
         return CameraExportConfig(
             camera_mode=self.camera_mode.currentData(), dolly_fraction=self._dollies[self._dolly_mode],
+            motion_profile=self.motion_profile.currentData(),
+            speed_curve=self._speed_curve if self.camera_mode.currentData() in PACED_CAMERAS else (),
             orbit_deg=self._angles[self._angle_mode], focus_xy=self._manual_focus,
+            focus_b_xy=self._pan_end if self.camera_mode.currentData() == "galactic_pan" else None,
             duration_sec=self._durations[self.duration.value()],
             fps=self._fps, output_width=self.output_width.currentData(), out_dir=self._output_dir,
             aspect_preset=self._aspect_value(), focus_points=self._focus_points,
@@ -2501,8 +2539,24 @@ class DeepSkyCraftWorkbench(StudioWindow):
         ):
             slider.setValue(round(value * 100))
 
+    def _edit_timing(self):
+        self._stop_live_preview()
+        camera = self._camera_config()
+        path = self._route_result[0] if self._route_result and self._route_current() else None
+        size = resolve_output_dimensions(self._input_aspect, camera.aspect_preset, camera.output_width)
+        dialog = TimingDialog(self, camera, path, self.scene.stars if self._scene_ready() else None, size)
+        if path is None:
+            self._timing_route.connect(dialog.route_ready)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._speed_curve = dialog.graph.curve
+            self._set_duration(dialog.duration.value())
+            self._schedule_autosave()
+            self._refresh_route()
+            self._request_preview()
+        dialog.deleteLater()
+
     def _set_duration(self, seconds: float) -> None:
-        self._durations = tuple(sorted({*_DURATIONS, *self._durations, seconds}))
+        self._durations = tuple(sorted({*_DURATIONS, seconds}))
         self.duration.setMaximum(len(self._durations) - 1)
         self.duration.setValue(self._durations.index(seconds))
         self._update_timeline_duration(self.duration.value())
@@ -2533,6 +2587,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _apply_profile_controls(self, preset: NebulaPreset | TargetProfile, engine: str) -> None:
         self._apply_depth_controls(preset, engine)
         self._set_camera_motion(preset.camera_mode, preset.dolly_fraction, preset.orbit_deg)
+        self.motion_profile.setCurrentIndex(0)
+        self._speed_curve = ()
         self._set_duration(preset.duration_sec)
         self._camera_preview = None
         self._refresh_canvas()
@@ -2731,6 +2787,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
         duration = self._durations[choice]
         actual = track_duration(self.track.keys) if self.track.enabled_track else duration
         self.duration_value.setText(f"{actual:g}s")
+        if hasattr(self, "timing_button"):
+            self.timing_button.setText("自定义时长与速度曲线" + ("  ·  已编辑" if self._speed_curve
+                                       and self.camera_mode.currentData() in PACED_CAMERAS else ""))
         options = self.duration_options
         if len(options.group.buttons()) != len(self._durations) or options.group.button(choice).text() != f"{duration:g}":
             options.set_options([f"{n:g}" for n in self._durations])
@@ -2900,7 +2959,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._stop_live_preview()
         mode = self.camera_mode.currentData()
         self._sync_motion_sliders()
-        multi = mode == "multi_focus"
+        multi = mode in ("multi_focus", "galactic_pan")
         self._sync_track()
         self.preview.multi_focus = multi
         self.point_panel.setVisible(multi)
@@ -2911,13 +2970,33 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self.focus_hint.setText("自动寻找明暗交界，也可点击指定云壁或暗带")
         if mode in REVEAL_CAMERAS:
             self.focus_hint.setText("点选想看到的亮云，镜头会从暗尘一侧绕入")
+        if mode == "galactic_pan":
+            self.focus_hint.setText("沿银河依次点选 2 至 6 个位置，拖动圆柄调整弧线")
+        if mode == "stellar_journey":
+            self.focus_hint.setText("点选远征终点。镜头持续接近，选择无缝循环可返回原位")
+        if mode == "deep_drift":
+            self.focus_hint.setText("点选希望保持稳定的主体，镜头绕它轻微漂移后回到原位")
+        if mode == "orbit_reveal":
+            self.focus_hint.setText("点选想揭示的主体。镜头从较暗的一侧切入，沿弧线绕到主体前方")
+        if mode == "galaxy_flyby":
+            self.focus_hint.setText("点选星系核心或保留自动定位。镜头沿亮区长轴掠过，无明显长轴时横向飞行")
+        if mode == "nebula_canyon":
+            self.focus_hint.setText("点选暗尘与亮云的交界，沿云壁起伏穿行")
+        if mode == "starfield_return":
+            self.focus_hint.setText("点选回望的主体，靠近后转向，从另一侧拉远")
         phases = {"starship_voyage": "逼近 → 掠飞 → 滑出", "multi_focus": "依次巡航",
+                  "galactic_pan": "靠近首站 → 连续巡礼 → 缓停", "deep_drift": "轻推 → 静漂 → 回到原位",
+                  "stellar_journey": "靠近 → 转向 → 抵达",
+                  "orbit_reveal": "暗侧靠近 → 环绕 → 揭示主体",
+                  "galaxy_flyby": "侧翼切入 → 掠过亮核 → 滑出",
+                  "nebula_canyon": "进入暗带 → 沿壁转向 → 抬升",
+                  "starfield_return": "靠近 → 弧形回望 → 拉远",
                   "cloud_reveal": "接近暗尘 → 绕入云隙 → 亮壁展开",
                   "cloud_immersion": "绕过暗尘 → 掠过云丝 → 进入云层",
                   "cloud_drift": "靠近 → 沿云壁侧移 → 缓停", "cloud_volume": "靠近 → 掠过立体云壁 → 缓停"}
         self.timeline_middle.setText(phases.get(mode, "镜头中段"))
         self.timeline_middle.setVisible(not self.track.enabled_track and self.control_tabs.currentIndex() != 2
-                                        and mode in DESKTOP_CAMERAS)
+                                        and mode in (*DESKTOP_CAMERAS, *NEW_CAMERAS))
         self._update_timeline_label()
         self._sync_actions()
         self._update_focus_status()
@@ -3059,12 +3138,14 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self.camera_mode.addItem(theme.icon("path", theme.GOLD), legacy[camera.camera_mode] + " · 旧工程",
                                      camera.camera_mode)
         self._set_camera_motion(camera.camera_mode, camera.dolly_fraction, camera.orbit_deg)
+        _select_data(self.motion_profile, camera.motion_profile)
+        self._speed_curve = camera.speed_curve
         self._manual_focus = camera.focus_xy
         self._focus_arc_bows = camera.focus_arc_bows
         points = camera.focus_points
         if camera.camera_mode == "dual_focus":
             points = tuple(dict.fromkeys(p for p in (camera.focus_xy, camera.focus_b_xy) if p is not None))
-        self._set_focus_points(points)
+        self._set_focus_points(points, pan_end=camera.focus_b_xy if camera.camera_mode == "galactic_pan" else None)
         self._fps = camera.fps
         self.track.set_keys(camera.view_keys, self._fps, camera.use_track)
         self._set_duration(camera.template_duration_sec or camera.duration_sec)
@@ -3291,8 +3372,11 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def local_edits(self) -> tuple[LocalEdit, ...]:
         return self._scene_defaults.local_edits
 
-    def _set_focus_points(self, points, selected: int = -1) -> None:
+    def _set_focus_points(self, points, selected: int = -1, *, pan_end=None) -> None:
         self._focus_points = tuple(points)
+        # CLI projects may specify just an end point with an automatic start.
+        # An explicit list of stops supersedes it, including after manual edits.
+        self._pan_end = None if self._focus_points else pan_end
         self.point_list.clear()
         for index, (x, y) in enumerate(points, 1):
             self.point_list.addItem(f"点 {index}  ({x:.3f}, {y:.3f})")
@@ -3360,6 +3444,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _reset_focus(self) -> None:
         self._stop_live_preview()
         self._manual_focus = None
+        self._pan_end = None
         if self.scene is not None:
             self._camera_preview = None
             self._refresh_canvas()
@@ -3377,8 +3462,12 @@ class DeepSkyCraftWorkbench(StudioWindow):
         coords = "—" if focus is None else f"({focus[0]:.3f}, {focus[1]:.3f})"
         if self.preview.multi_focus:
             points = self._focus_points
+            self.preview.explicit_stops = len(points)
             if self.scene is not None:
-                points = resolve_focus_points(points, self.scene.auto_focus_xy, self.scene.auto_focus_b_xy, self.scene.aspect)
+                pan = self.camera_mode.currentData() == "galactic_pan" and not points
+                second = self._pan_end if pan and self._pan_end is not None else self.scene.auto_focus_b_xy
+                points = resolve_focus_points(points, focus if pan else self.scene.auto_focus_xy,
+                                              second, self.scene.aspect)
             self.preview.focus_points = points
             coords = f"{len(points)} 个巡航点"
         mode = "—"
@@ -3593,8 +3682,11 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
     def _sync_track(self):
         active = self.track.enabled_track
+        self.motion_profile.setEnabled(not active and self.camera_mode.currentData() in PACED_CAMERAS)
         self.track_help.setVisible(not self.track.keys)
         self.duration_options.setVisible(not active)
+        if hasattr(self, "timing_button"):
+            self.timing_button.setVisible(not active)
         self._sync_transport()
         for control in (self.orbit, self.orbit_value, self.dolly, self.dolly_value):
             control.setEnabled(not active and (control in (self.orbit, self.orbit_value)
@@ -4115,14 +4207,17 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._finish_seek()
             return
         cycle, seconds = divmod(elapsed, cache.camera.duration_sec)
-        index = cache.slot(seconds)
+        slot = cache.slot(seconds)
+        # Open templates have uniformly spaced frames. Mirror the display
+        # index on the way back but keep scheduling on the forward clock.
+        index = len(cache.frames)-1-slot if cycle % 2 and cache.camera.one_way else slot
         self._display_sample(cache, index)
         with QSignalBlocker(self.timeline):
             self.timeline.setValue(cache.timeline_tick(index, self.timeline.maximum()))
         self._update_timeline_label()
         # Schedule from the original start so rounding and late GUI events
         # cannot accumulate across a loop (including sub-1 fps previews).
-        next_time = cache.times[index+1] if index+1 < len(cache.frames) else cache.camera.duration_sec
+        next_time = cache.times[slot+1] if slot+1 < len(cache.frames) else cache.camera.duration_sec
         deadline = self._live_started + (cycle * cache.camera.duration_sec + next_time) / self._play_speed
         self._live_timer.start(max(1, math.ceil(1000 * (deadline - monotonic()))))
 
