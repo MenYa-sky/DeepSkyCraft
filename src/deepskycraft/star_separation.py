@@ -12,6 +12,8 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import cv2
@@ -24,6 +26,7 @@ from .astro_catalog import (
     ESTIMATED_DEPTH_SOURCE,
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaSource, bailer_jones_distances_pc,
     assign_star_depths,
+    check_cancelled,
     match_stars_to_gaia,
     MatchEvidence,
 )
@@ -303,6 +306,7 @@ def run_starnet_cli(
     *,
     cache_dir: Path = Path(".cache/starnet"),
     timeout_sec: float = 300.0,
+    cancel_event: Event | None = None,
 ) -> np.ndarray:
     """Run a local StarNet++ CLI with a 16-bit RGB TIFF and return normalized RGB."""
     if composite.ndim != 3 or composite.shape[2] != 3 or not composite.size:
@@ -310,6 +314,7 @@ def run_starnet_cli(
     if not np.isfinite(composite).all() or np.any((composite < 0) | (composite > 1)):
         raise ValueError("composite must contain only finite RGB values in [0, 1]")
 
+    check_cancelled(cancel_event)
     executable = Path(cli_path).resolve()
     directory = Path(cache_dir).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -326,11 +331,29 @@ def run_starnet_cli(
         args = [str(input_tiff), str(output_tiff)]
         if (executable.parent / "StarNet2_weights.onnx").is_file():
             args = ["--input", str(input_tiff), "--output", str(output_tiff)]
-        subprocess.run(
-            [str(executable), *args],
-            cwd=executable.parent, timeout=timeout_sec, check=True, capture_output=True,
-            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        command = [str(executable), *args]
+        options = dict(cwd=executable.parent, stdin=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if cancel_event is None:
+            subprocess.run(command, timeout=timeout_sec, check=True, capture_output=True, **options)
+        else:
+            check_cancelled(cancel_event)
+            with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options) as child:
+                deadline = monotonic() + timeout_sec
+                try:
+                    while child.poll() is None:
+                        check_cancelled(cancel_event)
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, timeout_sec)
+                        cancel_event.wait(min(remaining, .1))
+                    check_cancelled(cancel_event)
+                    if child.returncode:
+                        raise subprocess.CalledProcessError(child.returncode, command)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
         output = cv2.imdecode(np.fromfile(output_tiff, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         # StarNet2 collapses identical RGB planes to a single channel.
         if (output is not None and output.ndim == 2
@@ -1400,7 +1423,7 @@ def _build_star_field(
 
 
 def separate_stars_and_nebula(
-    image_set: SceneImageSet, config: StarSeparationConfig | None = None
+    image_set: SceneImageSet, config: StarSeparationConfig | None = None, *, cancel_event: Event | None = None,
 ) -> SeparatedScene:
     """Use optional input layers or extract compact stars from the composite."""
     config = config or StarSeparationConfig()
@@ -1417,6 +1440,8 @@ def separate_stars_and_nebula(
         if cli := find_starnet_cli(config.starnet_cli):
             try:
                 cache = {} if config.starnet_cache_dir is None else {"cache_dir": config.starnet_cache_dir}
+                if cancel_event is not None:
+                    cache["cancel_event"] = cancel_event
                 starless = run_starnet_cli(composite, cli, **cache)
                 ran_starnet = True
             except (OSError, ValueError, cv2.error, subprocess.SubprocessError) as exc:

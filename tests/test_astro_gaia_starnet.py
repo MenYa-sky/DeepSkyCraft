@@ -303,6 +303,29 @@ def _composite() -> np.ndarray:
     return np.asarray([0.12, 0.09, 0.18] + star[:, :, None] * [0.65, 0.3, 0.4], dtype=np.float32)
 
 
+def test_starnet_cancel_reaps_child_before_cleanup(tmp_path, monkeypatch):
+    from concurrent.futures import CancelledError
+    from threading import Event
+    from unittest.mock import MagicMock
+
+    cancel = Event()
+    child = MagicMock()
+    child.__enter__.return_value = child
+    child.poll.return_value = None
+
+    def spawn(*args, **kwargs):
+        cancel.set()
+        return child
+
+    monkeypatch.setattr(separation.subprocess, "Popen", spawn)
+    with pytest.raises(CancelledError):
+        separation.run_starnet_cli(_composite(), tmp_path / "starnet2.exe",
+                                   cache_dir=tmp_path, cancel_event=cancel)
+    child.kill.assert_called_once()
+    child.wait.assert_called_once()
+    assert not list(tmp_path.iterdir())
+
+
 def test_portable_starnet_onnx(tmp_path, monkeypatch):
     import hashlib
 
@@ -453,8 +476,8 @@ def test_live_ngc7000_gaia_pixel_orientation(tmp_path, ngc7000_solution, ext):
 
 
 @pytest.mark.parametrize(("filename", "scale"), [("M45.jpg", 2.21), ("m33.jpg", 1.37), ("ic410.jpg", 0.96)])
-def test_live_astap_original_photo(tmp_path, filename, scale):
-    path = Path(r"E:\photo_out\0-深空天体") / filename
+def test_live_astap_original_photo(tmp_path, filename, scale, original_photo):
+    path = original_photo(filename)
     if not path.is_file() or not LOCAL_ASTAP.is_file() or not astro.find_astap_database_dir(LOCAL_ASTAP):
         pytest.skip("Local photo, ASTAP CLI or D80 tiles unavailable")
     ra, dec = astro.resolve_target_hint(path.stem)

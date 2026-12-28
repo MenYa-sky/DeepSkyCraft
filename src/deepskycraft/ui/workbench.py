@@ -27,7 +27,7 @@ from .._env import setting
 from ..star_separation import find_starnet_cli
 from .track_editor import TrackEditor
 from .timing import TimingDialog
-from .sequence_editor import SequenceEditor
+from .sequence_editor import SequenceEditor, save_sequence
 from ..camera_track import ViewKey, key_frames, duration as track_duration, preview_indices
 from ..motion import NEW_CAMERAS, PACED_CAMERAS
 from .studio_window import CanvasLegend, StudioWindow, TaskProgress, TitleBar
@@ -88,7 +88,8 @@ _PROGRESS_LABELS = {
     "separate": "分离恒星与星云…", "reconstruct": "构建高清云层…",
     "detail": "恢复照片细节", "ready": "场景已就绪", "upload": "上传场景到 GPU",
     "plan_reveal": "重建云体并比较遮挡路线…", "lighting": "计算云内光照与散射…",
-    "encode": "完成 MP4 编码", "transcode": "转码 1080p 分享版", "done": "导出完成",
+    "encode": "完成 MP4 编码", "published": "主视频已保存，正在写入检查帧",
+    "transcode": "转码 1080p 分享版", "done": "导出完成",
 }
 
 _STEPS = (("素材与重建", "cube"), ("运镜设计", "path"), ("调色与细节", "sliders"), ("检查与导出", "export"))
@@ -395,7 +396,7 @@ class FocusPreviewWidget(QLabel):
                     self.marker_dragged.emit(index, *self._foci()[index])
                 else:
                     self.bows_edited.emit(self.focus_arc_bows)
-            elif kind == "focus" and self.multi_focus and index >= self.explicit_stops:
+            elif self.multi_focus and (index if kind == "focus" else index + 1) >= self.explicit_stops:
                 # A click near a suggested stop selects the clicked position.
                 # Dragging a handle still edits the displayed itinerary.
                 focus = self._plane_position(self.image_rect(), event.position(), allow_outside=False)
@@ -552,6 +553,7 @@ class _Job(QObject):
         super().__init__()
         self.operation = operation
         self._check_cancel_on_return = check_cancel_on_return
+        self.video_saved = False
         self.cancel = cancel if cancel is not None else Event()
         # Let the worker finish native cleanup independently of the window.
         self._thread = Thread(target=self.run, name="deepskycraft-workbench", daemon=not finish_cleanup)
@@ -564,6 +566,8 @@ class _Job(QObject):
         return not self._thread.is_alive()
 
     def _report(self, done: int, total: int, stage: str) -> None:
+        if stage == "published":
+            self.video_saved = True
         check_cancelled(self.cancel)
         self.progress.emit(done, total, stage)
 
@@ -744,6 +748,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._speed_curve = ()
         self.sequence_shots = []
         self.saved_sequence = ()
+        self.sequence_path = None
         self._fps = _FPS
         self._job: _Job | None = None
         self._receive_result: Callable[[object], None] | None = None
@@ -908,7 +913,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         elif step == 1:
             current = self._camera_config()
             self._restore_camera_settings(replace(CameraExportConfig(), output_width=current.output_width,
-                                                  out_dir=current.out_dir, fps=current.fps,
+                                                  out_dir=current.out_dir, fps=current.fps, encoder=current.encoder,
                                                   also_export_1080p=current.also_export_1080p,
                                                   post_process=current.post_process))
             self._reset_focus()
@@ -916,6 +921,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self.reset_grade_button.click()
         else:
             _select_data(self.output_width, CameraExportConfig().output_width)
+            _select_data(self.output_fps, _FPS)
+            _select_data(self.encoder, CameraExportConfig().encoder)
             self.also_export_1080p.setChecked(False)
         self._record_edit()
 
@@ -2317,6 +2324,11 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.export_button.clicked.connect(self._request_export)
         self.export_button.setIcon(theme.icon("export", theme.INK))
         export.addRow("输出宽度", self.output_width)
+        self.output_fps = _combo([(f"{fps} fps", fps) for fps in (24, 25, 30, 50, 60)], selected=2)
+        self.output_fps.setAccessibleName("成片帧率")
+        self.output_fps.setToolTip("用于单镜头和编排导出，保持镜头时长。动态预览帧率在设置中调整。")
+        self.output_fps.currentIndexChanged.connect(self._output_fps_changed)
+        export.addRow("成片帧率", self.output_fps)
         self.encoder = _combo([("H.264 · 软件", "libx264"), ("H.264 · NVIDIA NVENC", "h264_nvenc")])
         self.encoder.setAccessibleName("视频编码器")
         self.encoder.setToolTip("硬件编码需要支持 NVENC 的 NVIDIA 显卡和驱动。默认软件编码。")
@@ -2324,7 +2336,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.render_estimate = studio_label("", "muted", wrap=True)
         export.addRow(self.render_estimate)
         self.specs = {}
-        for key in ("分辨率", "画幅", "帧率", "时长", "运镜"):
+        for key in ("分辨率", "画幅", "时长", "运镜"):
             value = self.specs[key] = studio_label("", "data")
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             export.addRow(key, value)
@@ -2368,7 +2380,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         checks.addLayout(tools)
         self.sequence_button = QPushButton("多镜头编排与转场")
         self.sequence_button.clicked.connect(self._open_sequence)
-        checks.addWidget(self.sequence_button)
+        group.insertWidget(0, self.sequence_button)
         self.web_export_button = QPushButton("导出网页 3D 互动包")
         self.web_export_button.setObjectName("primary")
         self.web_export_button.setIcon(theme.icon("web", theme.INK))
@@ -2423,11 +2435,19 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.export_modes.select(index)
         self.export_settings.setVisible(index != 2)
         self.export_group.setVisible(index == 0)
+        self.sequence_button.setVisible(index == 0)
         self.check_group.setVisible(index == 0)
         self.web_group.setVisible(index == 1)
         self.batch_group.setVisible(index == 2)
         self._sync_footer()
         self._update_specs()
+
+    def _output_fps_changed(self):
+        self._preview_width_changed()
+        self._fps = self.track.fps = self.output_fps.currentData()
+        self._update_timeline_duration(self.duration.value())
+        self._refresh_route()
+        self._schedule_autosave()
 
     def _update_specs(self):
         camera = self._camera_config()
@@ -2435,7 +2455,6 @@ class DeepSkyCraftWorkbench(StudioWindow):
         frames = round(camera.duration_sec * camera.fps)
         self.specs["分辨率"].setText(f"{width} × {height}" if self.sample_path else "—")
         self.specs["画幅"].setText(self.aspect_preset.currentText())
-        self.specs["帧率"].setText(f"{camera.fps:g} fps")
         self.specs["时长"].setText(f"{camera.duration_sec:g} 秒 · {frames} 帧")
         self.specs["运镜"].setText(f"自由运镜 · {len(camera.view_keys)} 个机位" if camera.authored else self.camera_mode.currentText())
         self.render_estimate.setText("")
@@ -2450,7 +2469,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 seconds = frames*(.016 + pixels/1.35e8 + (.06 if scale > 1. else 0.))
                 text = f"主片粗估 {max(1, round(.65*seconds))}–{max(2, round(1.75*seconds))} 秒 · " + text
             self.render_estimate.setText(text)
-            self.render_estimate.setToolTip("按本机 4070 Ti 高清云层测量估算，未计入构建、分享版转码与其他任务占用。")
+            self.render_estimate.setToolTip("以 RTX 4070 Ti 的高清云层测量值为参考，实际用时取决于本机硬件和场景。未计入构建与分享版转码。")
         name = self.scene.sample_name if self.scene is not None else None
         suffix = "_web" if self.export_modes.group.checkedId() == 1 else "_flythrough.mp4"
         self.output_filename.setText(name + suffix if name else "构建场景后显示文件名")
@@ -2586,7 +2605,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         if path is None:
             self._timing_route.connect(dialog.route_ready)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self._speed_curve = dialog.graph.curve
+            if camera.camera_mode in PACED_CAMERAS:
+                self._speed_curve = dialog.graph.curve
             self._set_duration(dialog.duration.value())
             self._schedule_autosave()
             self._refresh_route()
@@ -2834,8 +2854,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
         actual = track_duration(self.track.keys) if self.track.enabled_track else duration
         self.duration_value.setText(f"{actual:g}s")
         if hasattr(self, "timing_button"):
-            self.timing_button.setText("自定义时长与速度曲线" + ("  ·  已编辑" if self._speed_curve
-                                       and self.camera_mode.currentData() in PACED_CAMERAS else ""))
+            supports_curve = self.camera_mode.currentData() in PACED_CAMERAS
+            label = "自定义时长与速度曲线" if supports_curve else "自定义时长"
+            self.timing_button.setText(label + ("  ·  已编辑" if supports_curve and self._speed_curve else ""))
         options = self.duration_options
         if len(options.group.buttons()) != len(self._durations) or options.group.button(choice).text() != f"{duration:g}":
             options.set_options([f"{n:g}" for n in self._durations])
@@ -3195,6 +3216,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
             points = tuple(dict.fromkeys(p for p in (camera.focus_xy, camera.focus_b_xy) if p is not None))
         self._set_focus_points(points, pan_end=camera.focus_b_xy if camera.camera_mode == "galactic_pan" else None)
         self._fps = camera.fps
+        with QSignalBlocker(self.output_fps):
+            _select_data(self.output_fps, self._fps, f"{self._fps} fps")
         self.track.set_keys(camera.view_keys, self._fps, camera.use_track)
         self._set_duration(camera.template_duration_sec or camera.duration_sec)
         self._sync_track()
@@ -3666,7 +3689,9 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 catalog = "Gaia DR3" if code == 1 else "Hipparcos"
                 levels = ("—", "低", "中", "高")
                 extra = " · 补查" if ev.supplemental[i] else ""
-                text = (f"{catalog} {ev.ids[i]}{extra} · 约 {ev.pc[i]*3.26156:,.0f} 光年\n"
+                pc = ev.pc[i]
+                qualifier = "≤" if pc <= 5. else "≥" if pc >= 12000. else "约 "
+                text = (f"{catalog} {ev.ids[i]}{extra} · {qualifier}{pc*3.26156:,.0f} 光年\n"
                         f"编号可信度 {levels[ev.identity[i]]} · 角距 {ev.arcsec[i]:.2f}″   "
                         f"测距质量 {levels[ev.distance[i]]} · 视差信噪比 {ev.snr[i]:.1f}")
             self.star_detail.setText(text)
@@ -4556,8 +4581,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 percent = 20 + round(75 * done / steps)
             elif stage in ("plan_reveal", "lighting"):
                 percent = 20
-            elif stage in ("upload", "encode", "transcode", "done"):
-                percent = {"upload": 20, "encode": 95, "transcode": 98, "done": 100}[stage]
+            elif stage in ("upload", "encode", "published", "transcode", "done"):
+                percent = {"upload": 20, "encode": 95, "published": 96, "transcode": 98, "done": 100}[stage]
             else:
                 percent = round(20 * done / steps)
         self.progress_bar.setRange(0, total * 100)
@@ -4690,6 +4715,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 self.clean_cache_button.setEnabled(self._job is None and not self._retiring_jobs)
             return
         cancelled = (finished.cancel.is_set() or (self._batch_cancel_event and self._batch_cancel_event.is_set()))
+        if cancelled and finished.video_saved and self._receive_result == self._export_ready:
+            self.statusBar().showMessage("主视频已保存，已停止后续任务")
         self.progress_card.end(self._job_succeeded and not cancelled)
         self._job = None
         self._receive_result = None
@@ -4709,6 +4736,21 @@ class DeepSkyCraftWorkbench(StudioWindow):
         if not self._closing and not self._confirm_replace():
             event.ignore()
             return
+        if not self._closing and self.sequence_shots and tuple(self.sequence_shots) != self.saved_sequence:
+            name = self.sequence_path.name if self.sequence_path else "镜头编排"
+            answer = workflow.ask_unsaved(self, name, sequence=True)
+            if answer == QMessageBox.StandardButton.Save:
+                try:
+                    if not save_sequence(self, self):
+                        event.ignore()
+                        return
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "无法保存编排", str(exc))
+                    event.ignore()
+                    return
+            elif answer != QMessageBox.StandardButton.Discard:
+                event.ignore()
+                return
         self._closing = True
         self._cancel_detail_preview()
         self._still_session.release()

@@ -144,12 +144,15 @@ def recovery_path(cache_root: Path) -> Path | None:
     return None
 
 
-def atomic_write_json(path: Path, payload: dict | list) -> Path:
+def atomic_write_json(path: Path, payload: dict | list, *, max_bytes: int | None = None) -> Path:
     data = json.dumps(
         payload,
         ensure_ascii=False, indent=2, allow_nan=False,
     )
-    return _atomic_write(path, (data + "\n").encode("utf-8"))
+    encoded = (data + "\n").encode("utf-8")
+    if max_bytes is not None and len(encoded) > max_bytes:
+        raise ValueError("编排文件过大，请减少镜头后再保存")
+    return _atomic_write(path, encoded)
 
 
 def _atomic_write(path: Path, data: bytes) -> Path:

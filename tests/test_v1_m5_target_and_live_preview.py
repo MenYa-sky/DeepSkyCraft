@@ -62,9 +62,9 @@ def test_target_morphology_and_profiles(galaxy):
     ("m33", "galaxy"), ("M51", "galaxy"), ("m81", "galaxy"), ("M45", "reflection"),
     ("LDN_1235_LRGB1", "dark_dust"), ("M1", "remnant"), ("ngc6992", "remnant"),
 ])
-def test_image_only_on_read_only_photos(name, expected):
+def test_image_only_on_read_only_photos(name, expected, original_photo):
     from deepskycraft.io_loader import load_image_rgb_float32
-    photo = Path(r"E:\photo_out\0-深空天体") / f"{name}.jpg"
+    photo = original_photo(f"{name}.jpg")
     if not photo.is_file():
         pytest.skip("本机未安装实测素材")
     assert detect_target_type(load_image_rgb_float32(photo, 1280), source_name="") == expected

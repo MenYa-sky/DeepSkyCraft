@@ -56,13 +56,14 @@ def relink(state: ProjectState, choose) -> ProjectState | None:
     return replace(state, scene_config=replace(cfg, **updates)) if updates else state
 
 
-def ask_unsaved(window, name: str):
+def ask_unsaved(window, name: str, *, sequence: bool = False):
     from PySide6.QtWidgets import QMessageBox
 
     dialog = QMessageBox(window)
-    dialog.setWindowTitle("保存工程")
+    dialog.setWindowTitle("保存编排" if sequence else "保存工程")
     dialog.setText(f"要保存对「{name}」的修改吗？")
-    dialog.setInformativeText("稍后可以从自动保存恢复上次会话。")
+    dialog.setInformativeText("编排单独保存为 .dscut 文件，未保存的修改将在退出后丢失。" if sequence
+                              else "稍后可以从自动保存恢复上次会话。")
     dialog.setIcon(QMessageBox.Icon.Question)
     buttons = QMessageBox.StandardButton
     dialog.setStandardButtons(buttons.Save | buttons.Discard | buttons.Cancel)

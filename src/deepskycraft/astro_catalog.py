@@ -519,7 +519,7 @@ def _astap_solve_attempts(
             return None
         if status.is_file():
             output += b"\n" + status.read_bytes()
-        if not re.search(rb"\bno (?:plate )?solution found\b", output, re.I):
+        if binning != "metadata" and not re.search(rb"\bno (?:plate )?solution found\b", output, re.I):
             raise ValueError("ASTAP failed without a solver result")
         solved.unlink(missing_ok=True)
         status.unlink(missing_ok=True)

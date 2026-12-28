@@ -97,6 +97,17 @@ def _votable():
 """.encode("ascii")
 
 
+def test_only_supplement_accepts_complete_empty_results(field):
+    data = _votable()
+    empty = data[:data.index(b"<TR>")] + data[data.index(b"</TABLEDATA>"):]
+    for response in (empty, data.replace(b"<TD>28</TD>", b"<TD>-80</TD>")):
+        assert wide._parse(response, field, allow_empty=True) == ()
+        with pytest.raises(ValueError):
+            wide._parse(response, field)
+    with pytest.raises(ValueError):
+        wide._parse(empty.replace(b'"OK"', b'"ERROR"'), field, allow_empty=True)
+
+
 def test_motion_columns_preserve_source_order_and_legacy_cache(field, tmp_path):
     from hashlib import sha256
 

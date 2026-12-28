@@ -229,7 +229,8 @@ def test_off_center_g05_patch_has_full_dimensions_and_top_down_coordinates(tmp_p
     assert np.linalg.norm(plate.wcs.wcs.crpix - np.array([1500.5, 1000.5])) < 10
 
 
-def test_exif_hint_and_timeout_preserve_normal_astap_attempt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timeout", [True, False])
+def test_exif_hint_and_timeout_preserve_normal_astap_attempt(tmp_path, monkeypatch, timeout):
     assert astro.photo_target_hint("银心&天蝎座") == astro.resolve_target_hint("Galactic Center")
     assert astro.photo_target_hint("银心无关") is None
     path = tmp_path / "galaxy.jpg"
@@ -245,7 +246,9 @@ def test_exif_hint_and_timeout_preserve_normal_astap_attempt(tmp_path, monkeypat
         attempts.append(command)
         if len(attempts) == 1:
             assert remaining <= 6
-            raise subprocess.TimeoutExpired(command, remaining)
+            if timeout:
+                raise subprocess.TimeoutExpired(command, remaining)
+            return 1, b"invalid parameter"
         path.with_suffix(".wcs").touch()
         return 0, b""
 

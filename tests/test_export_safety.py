@@ -31,6 +31,25 @@ def _unexpected_render(*args, **kwargs):
     pytest.fail("Output conflicts must be reported before rendering")
 
 
+def test_single_video_cancel_during_encode_preserves_existing_master(scene, tmp_path):
+    from concurrent.futures import CancelledError
+    from threading import Event
+
+    cancel = Event()
+    master = tmp_path / "NGC7000_flythrough.mp4"
+    master.write_bytes(b"old master")
+    camera = pipeline.CameraExportConfig(duration_sec=1., fps=5, output_width=128, out_dir=tmp_path)
+
+    def stop(done, total, stage):
+        if stage == "encode":
+            cancel.set()
+
+    with pytest.raises(CancelledError):
+        pipeline.export_scene_video(scene, camera, on_progress=stop, cancel_event=cancel)
+    assert master.read_bytes() == b"old master"
+    assert not list(tmp_path.glob(".encode-*.mp4"))
+
+
 def test_voyage_cannot_replace_source_layer(tmp_path, monkeypatch):
     source = tmp_path / "layer_0_deep.png"
     prepared = pipeline.prepare_volume_scene(_photo(source))

@@ -19,6 +19,8 @@ from .motion import matched_ticks
 from .project_io import ProjectState, _project_payload, project_from_payload, atomic_write_json
 from .video_export import VideoWriter, resolve_output_dimensions
 
+_MAX_CUT_BYTES = 16 * 1024**2
+
 TRANSITIONS = {"dissolve": "平滑叠化", "flow": "连续运镜叠化", "match": "亮度匹配叠化",
                "black": "经黑场淡入淡出", "cut": "直接切换"}
 FLOW_TRANSITIONS = ("flow", "match")
@@ -58,12 +60,12 @@ def save_cut(path, shots):
         entries.append(dict(**source, transition=shot.transition, seconds=shot.seconds))
     if path.is_symlink():
         raise ValueError("请直接选择编排文件")
-    return atomic_write_json(path, dict(version=1, shots=entries))
+    return atomic_write_json(path, dict(version=1, shots=entries), max_bytes=_MAX_CUT_BYTES)
 
 
 def load_cut(path):
     path = Path(path)
-    if path.stat().st_size > 16*1024**2:
+    if path.stat().st_size > _MAX_CUT_BYTES:
         raise ValueError("编排文件过大")
     try:
         data = json.loads(path.read_text(encoding="utf8"))
@@ -382,7 +384,13 @@ def export_cut(shots, target, size, fps, *, encoder="libx264", cancel=None, prog
     target = Path(target).absolute()
     if target.suffix.lower() != ".mp4" or target.exists() or target.is_symlink():
         raise ValueError("请选择尚未使用的 MP4 文件名，保留旧成片")
-    p._check_output_directory(target.parent.resolve(), None)
+    directory = target.parent.resolve()
+    p._check_output_directory(directory, None)
+    for shot in shots:
+        if isinstance(shot.source, ProjectState):
+            sample = shot.source.scene_config.sample_path
+            if sample.is_dir():
+                p._check_output_directory(directory, sample.resolve())
     infos = [source_info(s) for s in shots]
     counts, overlaps, total = layout(shots, infos, fps)
     p.check_cancelled(cancel)

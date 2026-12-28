@@ -17,6 +17,19 @@ from ..project_io import load_project
 from . import theme
 
 
+def save_sequence(parent, studio):
+    default = studio.sequence_path or studio._output_dir / "镜头编排.dscut"
+    file, _ = QFileDialog.getSaveFileName(parent, "保存编排", str(default), "编排 (*.dscut)")
+    if not file:
+        return None
+    dest = Path(file).with_suffix(".dscut")
+    if dest != Path(file) and dest.exists():
+        raise ValueError("同名编排文件已存在，请另选文件名")
+    studio.sequence_path = seq.save_cut(dest, studio.sequence_shots)
+    studio.saved_sequence = tuple(studio.sequence_shots)
+    return studio.sequence_path
+
+
 def _preview_plan(items, infos, size, fps, budget):
     length = seq.layout(items, infos, fps)[2]/fps
     edge = min(512, max(size))
@@ -43,6 +56,7 @@ class SequenceEditor(QDialog):
         self.studio = workbench
         self.job_type = job_type
         self.job = None
+        self._video_info = {}
         self.frames = []
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -70,14 +84,16 @@ class SequenceEditor(QDialog):
             layout.addLayout(line)
             return buttons
 
-        row(left, [("打开编排", self.open_cut), ("保存编排", self.save)])
+        _, self.save_button = row(left, [("打开编排", self.open_cut), ("保存编排", self.save)])
         self.entries = QListWidget()
         self.entries.setAccessibleName("镜头顺序")
         self.entries.currentRowChanged.connect(self.selected)
         left.addWidget(self.entries)
-        row(left, [("加入当前镜头", self.append_current), ("添加工程或 MP4", self.add_files)])
-        row(left, [("上移", lambda: self.move_shot(-1)), ("下移", lambda: self.move_shot(1)),
-                   ("移出列表", self.remove_shot)])
+        current, _ = row(left, [("加入当前镜头", self.append_current), ("添加工程或 MP4", self.add_files)])
+        current.setEnabled(workbench.sample_path is not None)
+        self.up, self.down, self.remove = row(left, [
+            ("上移", lambda: self.move_shot(-1)), ("下移", lambda: self.move_shot(1)),
+            ("移出列表", self.remove_shot)])
         left.addWidget(QLabel("进入选中镜头时的转场"))
         form = QHBoxLayout()
         self.transition = QComboBox()
@@ -134,6 +150,8 @@ class SequenceEditor(QDialog):
     def refresh(self, idx):
         self.frames = []
         self.pause()
+        self.save_button.setEnabled(bool(self.shots))
+        self._update_title()
         self.canvas.setText("点击预览编排" if self.shots else "加入当前镜头，或添加工程和 MP4")
         self.seek.setRange(0, 0)
         self.seek.setEnabled(False)
@@ -150,19 +168,53 @@ class SequenceEditor(QDialog):
                 self.entries.addItem(f"{i+1:02}    {label}     /     {effect}")
             self.entries.setCurrentRow(min(idx, len(self.shots)-1))
         self.selected()
+        pending = {shot.source: shot for shot in self.shots
+                   if isinstance(shot.source, Path) and shot.source not in self._video_info}
+        if pending:
+            self.summary.setText("正在读取视频信息…")
+            self.play.setEnabled(False)
+            self.export.setEnabled(False)
+
+            def probe(progress):
+                result = {}
+                for path, shot in pending.items():
+                    progress(len(result), len(pending), f"正在读取 {path.name}")
+                    result[path] = seq.source_info(shot)
+                return result
+
+            self._start_job(probe, Event(), self._probed, probing=True)
+        else:
+            self._layout_info()
+
+    def _update_title(self):
+        path = self.studio.sequence_path
+        name = path.name if path else "镜头编排"
+        dirty = self.shots and tuple(self.shots) != self.studio.saved_sequence
+        self.setWindowTitle(name + (" · 未保存" if dirty else ""))
+
+    @Slot(object)
+    def _probed(self, result):
+        self._job_has_outcome = True
+        self._video_info.update(result)
+        self._layout_info()
+        self.status.setText("视频信息已就绪")
+
+    def _layout_info(self):
         camera = self.studio._camera_config()
         self.fps = camera.fps
         self.size = seq.resolve_output_dimensions(self.studio._input_aspect, camera.aspect_preset,
                                                   camera.output_width)
         try:
-            self.infos = [seq.source_info(shot) for shot in self.shots]
+            self.infos = [self._video_info[shot.source] if isinstance(shot.source, Path)
+                          else seq.source_info(shot) for shot in self.shots]
             for i, info in enumerate(self.infos):
                 shot = self.shots[i]
                 tip = str(shot.source if isinstance(shot.source, Path) else shot.source.scene_config.sample_path)
                 self.entries.item(i).setToolTip(f"{info.frames/info.fps:g} 秒 · {tip}")
             total = seq.layout(self.shots, self.infos, self.fps)[2] if self.shots else 0
-            self.summary.setText(f"{len(self.shots)} 个镜头    ·    {total/self.fps:.2f} 秒    ·    "
-                                 f"{self.size[0]} × {self.size[1]}    ·    {self.fps} fps")
+            codec = "NVENC" if camera.encoder == "h264_nvenc" else "软件编码"
+            self.summary.setText(f"{len(self.shots)} 个镜头  ·  {total/self.fps:.2f} 秒  ·  "
+                                 f"{self.size[0]} × {self.size[1]}  ·  {self.fps} fps  ·  {codec}")
         except (OSError, ValueError) as exc:
             total = 0
             self.summary.setText(str(exc))
@@ -171,6 +223,9 @@ class SequenceEditor(QDialog):
 
     def selected(self):
         i = self.entries.currentRow()
+        self.up.setEnabled(i > 0)
+        self.down.setEnabled(0 <= i < len(self.shots)-1)
+        self.remove.setEnabled(i >= 0)
         self.transition.setEnabled(i > 0)
         self.seconds.setEnabled(i > 0 and self.shots[i].transition != "cut")
         if i >= 0:
@@ -211,6 +266,9 @@ class SequenceEditor(QDialog):
         if files:
             try:
                 items = [seq.Shot(Path(f) if f.lower().endswith(".mp4") else load_project(f)) for f in files]
+                for item in items:
+                    if isinstance(item.source, Path):
+                        self._video_info.pop(item.source, None)
                 self.shots.extend(items)
                 self.refresh(len(self.shots)-1)
             except (OSError, ValueError) as exc:
@@ -227,6 +285,8 @@ class SequenceEditor(QDialog):
                                             QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                         return
                 self.shots[:] = loaded
+                self._video_info.clear()
+                self.studio.sequence_path = Path(file)
                 self.studio.saved_sequence = tuple(loaded)
                 self.refresh(0)
                 self.status.setText(f"已打开 {file}")
@@ -234,17 +294,12 @@ class SequenceEditor(QDialog):
                 self.status.setText(str(exc))
 
     def save(self):
-        file, _ = QFileDialog.getSaveFileName(self, "保存编排", str(self.studio._output_dir/"镜头编排.dscut"),
-                                              "编排 (*.dscut)")
-        if file:
-            try:
-                dest = Path(file).with_suffix(".dscut")
-                if dest != Path(file) and dest.exists():
-                    raise ValueError("同名编排文件已存在，请另选文件名")
-                self.status.setText(f"已保存 {seq.save_cut(dest, self.shots)}")
-                self.studio.saved_sequence = tuple(self.shots)
-            except (OSError, ValueError) as exc:
-                self.status.setText(str(exc))
+        try:
+            if dest := save_sequence(self, self.studio):
+                self._update_title()
+                self.status.setText(f"已保存 {dest}")
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
 
     def render(self):
         file, _ = QFileDialog.getSaveFileName(self, "另存完整视频", str(self.studio._output_dir/"组合镜头.mp4"),
@@ -283,11 +338,6 @@ class SequenceEditor(QDialog):
 
     def start(self, target):
         self.pause()
-        self.panel.setEnabled(False)
-        self.cancel.show()
-        self.progress.show()
-        self.progress.setRange(0, 0)
-        self.status.setText("正在准备镜头")
         cancel = Event()
         items = tuple(self.shots)
         infos = tuple(self.infos)
@@ -305,13 +355,22 @@ class SequenceEditor(QDialog):
                                               progress=progress, cancel=cancel, current=current))
             return frames, len(frames)/length
 
+        self._start_job(job, cancel, self.ready, publishing=target is not None)
+
+    def _start_job(self, job, cancel, receive, *, publishing=False, probing=False):
+        self._probing = probing
+        self.panel.setEnabled(False)
+        self.cancel.show()
+        self.progress.show()
+        self.progress.setRange(0, 0)
+        self.status.setText("正在准备镜头")
         self._job_has_outcome = False
         # Export checks cancellation before publishing, so a returned report is final.
         self.job = self.job_type(job, cancel, finish_cleanup=True,
-                                 check_cancel_on_return=target is None)
+                                 check_cancel_on_return=not publishing)
         self.job.progress.connect(self.report)
         self.job.error.connect(self.failed)
-        self.job.result.connect(self.ready)
+        self.job.result.connect(receive)
         self.job.finished.connect(self.finished_job)
         self.job.start()
 
@@ -324,6 +383,8 @@ class SequenceEditor(QDialog):
     @Slot(str)
     def failed(self, message):
         self._job_has_outcome = True
+        if self._probing:
+            self.summary.setText("请移出无法读取的素材，或重新添加文件。")
         self.status.setText(message)
 
     @Slot(object)
@@ -344,6 +405,8 @@ class SequenceEditor(QDialog):
     def finished_job(self):
         if self.job.cancel.is_set() and not self._job_has_outcome:
             self.status.setText("已取消")
+            if self._probing:
+                self.summary.setText("读取已取消。重新打开编排或修改列表可重试。")
         self.panel.setEnabled(True)
         self.progress.hide()
         self.cancel.hide()

@@ -325,7 +325,8 @@ class RoutePlot(QWidget):
         self.update()
 
     def _pixels(self):
-        return [QPointF(38 + x*(self.width() - 82), 26 + z*(self.height() - 48)) for x, z in self.points]
+        # Keep both end labels and their hit boxes below the heading and clock.
+        return [QPointF(38 + x*(self.width() - 82), 36 + z*(self.height() - 54)) for x, z in self.points]
 
     @staticmethod
     def _ends(points):
@@ -367,7 +368,9 @@ class RoutePlot(QWidget):
         p.setFont(font)
         p.setPen(QColor(theme.MUTED))
         p.drawText(10, 19, "轨迹俯视")
-        p.drawText(self.width() - 50, self.height() - 10, f"{self.seconds * self.fraction:.2f} s")
+        p.drawText(QRectF(80, 4, self.width()-90, 20),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                   f"{self.seconds * self.fraction:.2f} s")
         if not self.points:
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.message)
             return

@@ -66,7 +66,7 @@ def _fetch(solution, cache, query, cancel):
     path = cache.root / "esa-supplement-v1" / (key + ".vot")
 
     def parse(data):
-        rows = archive._parse(data, solution)
+        rows = archive._parse(data, solution, allow_empty=True)
         if len(rows) > _LIMIT:
             raise ValueError("Too many supplemental stars")
         return rows

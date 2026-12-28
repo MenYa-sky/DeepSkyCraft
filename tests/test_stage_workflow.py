@@ -45,6 +45,75 @@ def finish(w):
     assert not w._job
 
 
+def test_close_protects_unsaved_sequence_separately(studio, monkeypatch, tmp_path):
+    from deepskycraft import sequence
+    from PySide6.QtWidgets import QFileDialog
+
+    w = studio
+    w._saved_project = w._project_state()
+    w.sequence_shots.append(sequence.Shot(w._saved_project))
+    calls = []
+
+    def prompt(parent, name, *, sequence=False):
+        calls.append(sequence)
+        return QMessageBox.StandardButton.Save
+
+    monkeypatch.setattr(workflow, "ask_unsaved", prompt)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: ("", ""))
+    assert not w.close() and w.isVisible() and not w.saved_sequence
+    dest = tmp_path / "work.dscut"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(dest), ""))
+    assert w.close() and calls == [True, True]
+    assert sequence.load_cut(dest) == w.sequence_shots
+
+
+def test_export_settings_and_curve_survive_other_pages(studio, monkeypatch):
+    w = studio
+    curve = (1., 1., 1., 1., 2., 1., 1., 1., 1.)
+    w._restore_camera_settings(p.CameraExportConfig(camera_mode="galactic_pan", fps=27,
+                                                   encoder="h264_nvenc", speed_curve=curve))
+    assert w.output_fps.currentData() == 27
+    w._show_step(3)
+    ui._select_data(w.output_fps, 24)
+    assert w._camera_config().fps == w.track.fps == 24
+    assert w.timeline.maximum() == 239
+    w._show_step(1)
+    w._select_camera_mode("cloud_immersion")
+    monkeypatch.setattr(ui.TimingDialog, "exec", lambda self: ui.QDialog.DialogCode.Accepted)
+    monkeypatch.setattr(w, "_request_preview", lambda: None)
+    w._edit_timing()
+    w._select_camera_mode("galactic_pan")
+    assert w._camera_config().speed_curve == curve
+    w._reset_section()
+    assert w.encoder.currentData() == "h264_nvenc" and w._camera_config().fps == 24
+    w._show_step(3)
+    w._reset_section()
+    assert w.encoder.currentData() == "libx264" and w._camera_config().fps == 30
+
+
+def test_sequence_metadata_off_ui_thread_and_reused(studio, monkeypatch, tmp_path, wait_gui):
+    from deepskycraft import sequence
+
+    calls = []
+
+    def probe(shot):
+        calls.append(get_ident())
+        return sequence.Timing(120, 30., 1.5)
+
+    monkeypatch.setattr(sequence, "source_info", probe)
+    studio.sequence_shots.extend([sequence.Shot(tmp_path / "clip.mp4")] * 2)
+    dialog = ui.SequenceEditor(studio, ui._Job)
+    wait_gui(lambda: dialog.job is None)
+    assert dialog.play.isEnabled()
+    dialog.entries.setCurrentRow(1)
+    dialog.seconds.setValue(.4)
+    assert "7.60" in dialog.summary.text()
+    dialog.move_shot(-1)
+    assert len(calls) == 1 and calls[0] != get_ident()
+    assert "7.20" in dialog.summary.text()
+    dialog.close()
+
+
 def test_handoff_and_unsaved(studio, monkeypatch, tmp_path):
     w = studio
     dest = tmp_path / "移动.dscraft"

@@ -250,6 +250,20 @@ def test_near_star_defocus_and_fade_leave_distant_star_intact():
                 assert profile(soft)[0] < 10
 
 
+def test_sequence_rejects_large_save_and_protects_directory_sources(tmp_path, monkeypatch):
+    directory = tmp_path / "source"
+    directory.mkdir()
+    shot = seq.Shot(ProjectState(p.VolumeSceneConfig(directory), p.CameraExportConfig()))
+    with pytest.raises(ValueError, match="read-only"):
+        seq.export_cut([shot], directory / "nested" / "film.mp4", (320, 180), 24)
+    assert not (directory / "nested").exists()
+    target = seq.save_cut(tmp_path / "工程.dscut", [shot])
+    monkeypatch.setattr(seq, "_MAX_CUT_BYTES", target.stat().st_size)
+    with pytest.raises(ValueError, match="过大"):
+        seq.save_cut(target, [shot, shot])
+    assert seq.load_cut(target) == [shot]
+
+
 def test_timing_and_sequence_controls_offscreen(tmp_path, monkeypatch):
     monkeypatch.setenv('QT_QPA_PLATFORM','offscreen')
     from PySide6.QtWidgets import QApplication

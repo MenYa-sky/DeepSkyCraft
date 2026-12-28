@@ -1,8 +1,27 @@
 """Keep GUI smoke tests out of the desktop user's recovery session."""
 
+import os
+from pathlib import Path
 import sys
 
 import pytest
+
+
+@pytest.fixture(scope="session")
+def original_photo():
+    """Look up optional read-only test inputs, including nested photo libraries."""
+    root = Path(os.environ.get("DEEPSKYCRAFT_TEST_PHOTOS", r"E:\photo_out\0-深空天体"))
+
+    def locate(name):
+        direct = root / name
+        if direct.is_file() or not root.is_dir():
+            return direct
+        matches = [path for path in root.rglob(name) if path.is_file()]
+        if len(matches) > 1:
+            pytest.skip(f"Multiple test photos named {name}, select a narrower test directory")
+        return matches[0] if matches else direct
+
+    return locate
 
 
 @pytest.fixture(autouse=True)
@@ -13,7 +32,7 @@ def isolated_workbench_cache(monkeypatch, tmp_path):
     # A non-interactive close preserves the recovery snapshot. Prompt branches
     # are exercised explicitly in the studio workflow tests.
     from deepskycraft.ui import workflow
-    def skip_prompt(*_):
+    def skip_prompt(*_, **kwargs):
         from PySide6.QtWidgets import QMessageBox
         return QMessageBox.StandardButton.Discard
 

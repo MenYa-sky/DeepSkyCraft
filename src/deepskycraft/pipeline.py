@@ -538,7 +538,7 @@ def _reconstruct_volume(
     star_config, solver = _volume_star_config(image_set, grid, use_gaia, prefer_starnet, astrometry_hint,
                                             on_progress, cancel_event, catalog_mode)
     _build_stage(2, "separate", on_progress, cancel_event)
-    layers = separate_stars_and_nebula(image_set, star_config)
+    layers = separate_stars_and_nebula(image_set, star_config, cancel_event=cancel_event)
     check_cancelled(cancel_event)
     focus_xy = estimate_salient_focus(layers.starless)
     _build_stage(3, "reconstruct", on_progress, cancel_event)
@@ -645,7 +645,7 @@ def _reconstruct_hd_cloud(
     _build_stage(2, "separate", on_progress, cancel_event)
     if depth_preset == "galaxy":
         star_config = replace(star_config, preserve_galaxy_core=True)
-    layers = separate_stars_and_nebula(detection, star_config)
+    layers = separate_stars_and_nebula(detection, star_config, cancel_event=cancel_event)
     check_cancelled(cancel_event)
     if detection is not image_set:
         layers = _lift_star_layers(layers, image_set.composite)
@@ -2021,6 +2021,8 @@ def _render_volume_video(
         adapter = renderer.adapter_info if hd or starship else None
         start = time.perf_counter()
         options = {} if encoder == "libx264" else {"encoder": encoder}
+        if cancel_event is not None:
+            options["before_publish"] = lambda: check_cancelled(cancel_event)
         # Consume frame N while the GPU renders N+1. Keep one outstanding
         # frame, maintain ordering and propagate failures before publication.
         def deliver(index, frame, pose):
@@ -2069,6 +2071,8 @@ def _render_volume_video(
             check_cancelled(cancel_event)
             if on_progress:
                 on_progress(path.num_frames, path.num_frames, "encode")
+        if on_progress:
+            on_progress(path.num_frames, path.num_frames, "published")
         total_render_sec = time.perf_counter() - start
     for filename, key_frame in key_frames.items():
         check_cancelled(cancel_event)

@@ -207,7 +207,7 @@ def _download(query: str, cancel_event: Event | None, deadline: float | None = N
             interval = min(5., interval + 1.)
 
 
-def _parse(data: bytes, solution: WcsSolveResult) -> tuple[GaiaSource, ...]:
+def _parse(data: bytes, solution: WcsSolveResult, *, allow_empty: bool = False) -> tuple[GaiaSource, ...]:
     """Validate TAP completion and project just the padded photographic area."""
     from astropy.io.votable import parse
 
@@ -226,13 +226,17 @@ def _parse(data: bytes, solution: WcsSolveResult) -> tuple[GaiaSource, ...]:
     except Exception as exc:
         raise ValueError("Invalid wide-field Gaia response") from exc
     ids, ra, dec, plx, error, mag, color = fields
-    if (not 0 < len(table) <= _LIMIT or ids.dtype.kind not in "iu" or ids.dtype.itemsize != 8
+    if (len(table) > _LIMIT or ids.dtype.kind not in "iu" or ids.dtype.itemsize != 8
             or any(col.dtype.kind != "f" for col in fields[1:])
             or any(np.ma.getmaskarray(col).any() for col in (ids, ra, dec, mag))
             or not ((ids.data > 0) & (ra.data >= 0) & (ra.data < 360)
                     & (dec.data >= -90) & (dec.data <= 90) & np.isfinite(mag.data)).all()
             or len(np.unique(ids.data)) != len(ids)):
         raise ValueError("Invalid Gaia source data")
+    if not len(table):
+        if allow_empty:
+            return ()
+        raise ValueError("No Gaia sources within the photograph")
     wcs = solution.wcs
     size = np.asarray(wcs.pixel_shape)
     pad = _PADDING * max(size)
@@ -246,6 +250,8 @@ def _parse(data: bytes, solution: WcsSolveResult) -> tuple[GaiaSource, ...]:
         raise ValueError("Cannot project Gaia coordinates") from exc
     inside = np.flatnonzero(((xy >= -pad-.5) & (xy < size+pad-.5)).all(axis=1))
     if not len(inside):
+        if allow_empty:
+            return ()
         raise ValueError("No Gaia sources within the photograph")
     selected = inside[np.lexsort((ids[inside], mag[inside]))]
     plx, error, color = (col.filled(np.nan) for col in (plx, error, color))
