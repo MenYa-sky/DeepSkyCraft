@@ -2115,6 +2115,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         ], selected=1)
         self.camera_mode.setObjectName("motion")
         self.camera_mode.setAccessibleName("镜头类型")
+        self.camera_mode.setMaxVisibleItems(self.camera_mode.count())
+        self.camera_mode.view().setIconSize(QSize(16, 16))
         for i in range(self.camera_mode.count()):
             self.camera_mode.setItemIcon(i, theme.icon("path", theme.GOLD))
         self.route_plot = RoutePlot()

@@ -38,6 +38,42 @@ def load_photo(w, tmp_path):
     return rgb
 
 
+def test_camera_dropdown_opens_below_field_and_reaches_last_item(studio):
+    studio.opening.finish()
+    studio._show_editor()
+    studio._show_step(1)
+    QApplication.processEvents()
+    combo = studio.camera_mode
+    # Keep the field near the top even on Qt's small virtual test screen.
+    origin = combo.screen().availableGeometry().topLeft() + QPoint(40, 90)
+    studio.move(studio.pos() + (origin - combo.mapToGlobal(QPoint())))
+    QApplication.processEvents()
+    view = combo.view()
+    try:
+        QTest.mouseClick(combo, Qt.LeftButton)
+        QApplication.processEvents()
+        popup = view.window()
+        assert popup.isVisible()
+        assert popup.y() >= combo.mapToGlobal(combo.rect().bottomLeft()).y()
+        assert view.geometry() == popup.rect()  # no exposed white menu gutters
+        QTest.keyClick(view, Qt.Key_End)
+        QApplication.processEvents()
+        assert view.currentIndex().row() == combo.count() - 1
+        last = view.visualRect(view.currentIndex()).center()
+        assert view.viewport().rect().contains(last)
+        QTest.mouseMove(view.viewport(), last)
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=last)
+        assert combo.currentIndex() == combo.count() - 1
+        assert not popup.isVisible()
+        QTest.mouseClick(combo, Qt.LeftButton)
+        QApplication.processEvents()
+        assert popup.y() >= combo.mapToGlobal(combo.rect().bottomLeft()).y()
+        QTest.keyClick(view, Qt.Key_Escape)
+        assert combo.currentIndex() == combo.count() - 1
+    finally:
+        combo.hidePopup()
+
+
 def test_starnet_new_source_and_project_settings(studio, tmp_path):
     from dataclasses import replace
 

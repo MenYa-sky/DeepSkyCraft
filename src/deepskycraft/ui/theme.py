@@ -99,6 +99,11 @@ def load_offscreen_fonts() -> None:
 class DarkComboBox(QComboBox):
     """Draw the dropdown affordance consistently across Windows and offscreen."""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # Qt may create the view with menu-style scrolling before the theme is applied.
+        self.view().setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
@@ -154,7 +159,7 @@ QPushButton, QToolButton, QComboBox, QDoubleSpinBox, QLineEdit {
     background: #313131; border: 1px solid #393939; border-radius: 6px; padding: 4px 7px; min-height: 21px;
 }
 QLineEdit, QComboBox, QDoubleSpinBox { background: $INPUT; border-color: transparent; }
-QComboBox { padding-right: 17px; }
+QComboBox { padding-right: 17px; combobox-popup: 0; }
 QComboBox#motion { background: #303030; border: 1px solid #393939; font-weight: 600; min-height: 28px; }
 QComboBox#speed { background: transparent; }
 QComboBox::drop-down { border: 0; width: 18px; }
@@ -199,6 +204,10 @@ QPushButton#segment:focus, QPushButton#ghost:focus, QToolButton#ghost:focus, QPu
 QListWidget, QComboBox QAbstractItemView, QMenu {
     background: $CARD; border: 1px solid #484848; selection-background-color: #494035; selection-color: $TEXT;
 }
+QComboBox QAbstractItemView { outline: 0; }
+QComboBox QAbstractItemView::item { min-height: 30px; padding: 0 7px; }
+QComboBox QAbstractItemView::item:selected { background: #494035; color: $GOLD; }
+QComboBox QAbstractItemView::item:disabled { color: $QUIET; }
 QListWidget { border-radius: 5px; }
 QListWidget::item { padding: 3px 6px; }
 QMenu::item { padding: 7px 16px; }
