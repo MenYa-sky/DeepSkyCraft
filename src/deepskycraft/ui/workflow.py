@@ -5,7 +5,50 @@ import json
 from pathlib import Path
 
 from ..io_loader import _SUPPORTED_EXTS
+from ..pipeline import CameraExportConfig
 from ..project_io import ProjectState, atomic_write_json, is_project_path
+
+CAMERA_LABELS = {
+    "stellar_journey": "星际远征", "galactic_pan": "银河巡礼", "deep_drift": "深空静漂",
+    "orbit_reveal": "环绕揭幕", "galaxy_flyby": "星系掠飞", "nebula_canyon": "星云峡谷",
+    "starfield_return": "回望星海",
+}
+
+# Saved projects keep their original paths without putting retired modes back in the picker.
+_LEGACY_CAMERAS = {
+    "starship_voyage": ("星际飞船穿越", "stellar_journey"),
+    "elliptical": ("椭圆横掠", "orbit_reveal"),
+    "cloud_drift": ("云间漫游", "nebula_canyon"),
+    "cloud_volume": ("云体穿行", "nebula_canyon"),
+    "cloud_reveal": ("穿云追光", "orbit_reveal"),
+    "cloud_immersion": ("沉浸穿云", "nebula_canyon"),
+    "push_in": ("深邃直推", "stellar_journey"),
+    "breathe": ("轻柔呼吸视差", "deep_drift"),
+    "multi_focus": ("多点巡航", "galactic_pan"),
+    "turntable": ("环绕主体", "orbit_reveal"),
+    "s_glide": ("S 形滑行", "nebula_canyon"),
+    "dual_focus": ("双焦点巡航", "galactic_pan"),
+    "cinematic": ("电影运镜", "orbit_reveal"),
+    "interstellar": ("星际穿行", "stellar_journey"),
+}
+
+
+def preset_camera(camera: CameraExportConfig) -> CameraExportConfig:
+    """Adapt a named preset for a new shot without changing the saved preset or project."""
+    if camera.camera_mode in CAMERA_LABELS:
+        return camera
+    _, replacement = _LEGACY_CAMERAS[camera.camera_mode]
+    return replace(camera, camera_mode=replacement,
+                   dolly_fraction=min(camera.dolly_fraction, .60),
+                   orbit_deg=min(camera.orbit_deg, 30.) if camera.orbit_deg is not None else None)
+
+
+def camera_label(mode: str) -> str:
+    if mode in CAMERA_LABELS:
+        return CAMERA_LABELS[mode]
+    label, _ = _LEGACY_CAMERAS.get(mode, (mode, None))
+    return f"{label} · 旧工程"
+
 
 _ASSETS = {"sample_path": "原片或样本目录", "starless_path": "无星图层", "stars_path": "星点图层",
            "depth_map_path": "深度图", "thickness_map_path": "厚度图"}

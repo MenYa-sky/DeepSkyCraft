@@ -119,8 +119,7 @@ def test_workbench_target_default_and_engine_specific_orbit(tmp_path, monkeypatc
         window.apply_preset_button.click()
         assert (window.depth_range.value(), window.cloud_thickness.value()) == (95, 20)
 
-        window._select_camera_mode("turntable")
-        assert window.camera_mode.currentText() == "椭圆横掠"
+        assert window.camera_mode.currentText() == "星系掠飞"
         assert (window.orbit.minimum(), window.orbit.maximum(), window._camera_config().orbit_deg) == (0, 30, 18)
         window.orbit.setValue(17)
         window.engine.setCurrentIndex(window.engine.findData("volume_r5"))
@@ -131,7 +130,7 @@ def test_workbench_target_default_and_engine_specific_orbit(tmp_path, monkeypatc
         window.preset_combo.setCurrentIndex(window.preset_combo.findData("emission_wide"))
         window.target_type.setCurrentIndex(window.target_type.findData("reflection"))
         assert window.preset_combo.currentText() == "反射星云默认"
-        assert window.camera_mode.currentData() == "breathe"
+        assert window.camera_mode.currentData() == "deep_drift"
     finally:
         if window._job is not None:
             window._job.wait()

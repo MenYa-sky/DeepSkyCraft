@@ -24,13 +24,13 @@
 [Set up the project](#run-from-source) once, then double-click **启动工作台.cmd** in the project folder. Drag the included [NGC 7000 photograph](./datasets/samples/ngc7000/composite.jpg) onto the home screen, or use **••• → 选择样本目录** to open `datasets/samples/ngc7000`.
 
 1. In **素材与重建** (Scene), select **高清云层** (HD Clouds) and click **构建 3D 场景**. To work offline without a catalog, clear **启用 ASTAP、Gaia DR3 与 Hipparcos**.
-2. Continue to **运镜设计** (Camera), choose **椭圆横掠** (Elliptical Sweep) and press `Space`. Watch how the bright stars move relative to the dust lane.
+2. Continue to **运镜设计** (Camera), choose **星际远征** (Stellar Journey) and press `Space`. Watch how the bright stars move relative to the dust lane.
 3. In **调色与细节** (Color and Detail), drag the **A/B 对比** divider to inspect star edges and shadow detail at the same instant.
 4. In **检查与导出** (Review and Export), choose an output folder and click **导出 MP4**. For an interactive scene, choose **网页 3D** and keep the entire exported `_web` folder together.
 
 ## Features
 
-**Fly into a cloud.** Try **沉浸穿云** (Cloud Immersion). Pick a bright rim beyond a dust lane and start with an 8-second shot, 57% push-in and a 27° arc. Pause at the closest approach and adjust **近景微丝** to see how the fine filaments follow the texture in your photograph.
+**Fly into a cloud.** Try **星云峡谷** (Nebula Canyon). Pick a dust lane beside a bright cloud and start with a 12-second shot, 51% push-in and a 17° arc. Watch the foreground filaments cross the bright region midway through the shot.
 
 | Step | What you can do |
 | --- | --- |
@@ -43,7 +43,7 @@
 
 **How depth is estimated.** ASTAP solves the star field. Stars with reliable catalog matches use distances from Gaia DR3 or Hipparcos. Other stars use estimated depths. Cloud geometry, hidden structures and lighting are inferred from a single photograph. Stellar distances alone cannot establish where each dust filament lies relative to the stars.
 
-**Web and video.** Web export requires HD Clouds and a compatible camera such as Elliptical Sweep. Custom viewpoint tracks and the four cloud paths (云间漫游, 云体穿行, 穿云追光 and 沉浸穿云) support desktop preview and video. Disable custom tracks and switch to a compatible camera before exporting for the web.
+**Web and video.** All seven built-in camera paths support web export with HD Clouds. Custom viewpoint tracks and some older project paths are limited to desktop preview and video. Disable custom tracks and select a built-in path for web export.
 
 **Wide fields.** With catalogs enabled, the solver can use tiled or wide-field queries, refine stellar centers and remove duplicate matches. Cached results remain available offline. After setup, run `python scripts/benchmark_catalog.py` to compare single-star and batch distance estimates offline.
 
@@ -83,7 +83,7 @@ These commands use the included NGC 7000 image. Replace `ngc7000` with `ic434` o
 
 ```powershell
 # 10 seconds of 16:9 video at 4K and 30 fps, plus a 1080p copy
-.\.venv\Scripts\python.exe -m deepskycraft.cli render --sample "datasets/samples/ngc7000/composite.jpg" --camera elliptical --width 3840 --aspect 16:9 --duration 10 --fps 30 --also-1080p --out-dir "outputs/my_video" --no-gaia
+.\.venv\Scripts\python.exe -m deepskycraft.cli render --sample "datasets/samples/ngc7000/composite.jpg" --camera stellar_journey --width 3840 --aspect 16:9 --duration 10 --fps 30 --also-1080p --out-dir "outputs/my_video" --no-gaia
 
 # Web entry point at outputs/my_web/ngc7000_web/index.html
 .\.venv\Scripts\python.exe -m deepskycraft.cli export-web --sample "datasets/samples/ngc7000" --out-dir "outputs/my_web" --no-gaia

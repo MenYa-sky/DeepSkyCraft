@@ -196,11 +196,11 @@ def test_offscreen_workbench_target_and_live_preview(photo, tmp_path, monkeypatc
         assert window.target_type.currentData() == "auto"
         assert window.target_type.currentText() == "自动识别（星系）"
         assert (window.depth_range.value(), window.cloud_thickness.value(), window.depth_samples.currentData()) == (95, 20, 16)
-        assert (window._camera_config().camera_mode, window._camera_config().duration_sec) == ("elliptical", 12)
+        assert (window._camera_config().camera_mode, window._camera_config().duration_sec) == ("galaxy_flyby", 12)
 
         window.target_type.setCurrentIndex(window.target_type.findData("reflection"))
         assert window.preset_combo.currentText() == "反射星云默认"
-        assert window.depth_range.value() == 80 and window.camera_mode.currentData() == "breathe"
+        assert window.depth_range.value() == 80 and window.camera_mode.currentData() == "deep_drift"
         window.depth_range.setValue(77)
         window.use_gaia.setChecked(False)
         window.play_preview_button.click()

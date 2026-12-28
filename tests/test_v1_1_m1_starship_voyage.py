@@ -192,7 +192,7 @@ def test_offscreen_workbench_switches_mode_and_renders_current_frame(hd_scene, t
         window._restore_scene_settings(config)
         window._scene_built(config, scene)
         previous_angle = window.orbit.value()
-        window.camera_mode.setCurrentIndex(window.camera_mode.findData("starship_voyage"))
+        window._select_camera_mode("starship_voyage")
         assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (15, 60, 35)
         assert window.timeline_middle.text() == "逼近 → 掠飞 → 滑出"
         assert not window.timeline_middle.isHidden()
@@ -210,7 +210,7 @@ def test_offscreen_workbench_switches_mode_and_renders_current_frame(hd_scene, t
         assert frame.max() > 60
         assert scene._starship_scene.volume.config.floating_sky_cut
         assert window.scene.engine == "hd_cloud"
-        window.camera_mode.setCurrentIndex(window.camera_mode.findData("elliptical"))
+        window._select_camera_mode("elliptical")
         assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (0, 30, previous_angle)
         assert window.timeline_middle.isHidden()
     finally:

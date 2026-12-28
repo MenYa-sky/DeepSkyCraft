@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 from .. import sequence as seq
 from ..hardware import preview_cache_mib
 from ..project_io import load_project
-from . import theme
+from . import theme, workflow
 
 
 def save_sequence(parent, studio):
@@ -162,8 +162,7 @@ class SequenceEditor(QDialog):
                     label = shot.name
                 else:
                     mode = shot.source.camera_config.camera_mode
-                    combo = self.studio.camera_mode
-                    label = f"{shot.name}  ·  {combo.itemText(combo.findData(mode)) or mode}"
+                    label = f"{shot.name}  ·  {workflow.camera_label(mode)}"
                 effect = seq.TRANSITIONS[shot.transition] if i else "片头"
                 self.entries.addItem(f"{i+1:02}    {label}     /     {effect}")
             self.entries.setCurrentRow(min(idx, len(self.shots)-1))

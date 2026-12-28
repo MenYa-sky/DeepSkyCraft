@@ -74,6 +74,32 @@ def test_camera_dropdown_opens_below_field_and_reaches_last_item(studio):
         combo.hidePopup()
 
 
+def test_new_shots_and_presets_only_offer_current_cameras(studio):
+    from deepskycraft.motion import NEW_CAMERAS
+    from deepskycraft.presets import BUILTIN_PRESETS, TARGET_PROFILES
+
+    combo = studio.camera_mode
+    assert combo.count() == 7
+    assert {combo.itemData(i) for i in range(combo.count())} == set(NEW_CAMERAS)
+    assert studio._camera_config().camera_mode == "stellar_journey"
+    assert "远征" in studio.focus_hint.text()
+    for preset in (*TARGET_PROFILES.values(), *BUILTIN_PRESETS.values()):
+        studio._apply_profile_controls(preset, "hd_cloud")
+        assert studio._camera_config().camera_mode == preset.camera_mode in NEW_CAMERAS
+
+    studio._show_editor()
+    studio._show_step(1)
+    studio._restore_camera_settings(ui.CameraExportConfig("turntable", orbit_deg=360.))
+    assert studio._camera_config().orbit_deg == 360.
+    combo.setCurrentIndex(combo.findData("galactic_pan"))
+    assert combo.count() == 7 and not combo.placeholderText()
+    assert studio._camera_config().orbit_deg == 30.
+    assert studio.preview.multi_focus
+    studio._reset_section()
+    assert studio._camera_config().camera_mode == "stellar_journey"
+    assert not studio.preview.multi_focus
+
+
 def test_starnet_new_source_and_project_settings(studio, tmp_path):
     from dataclasses import replace
 

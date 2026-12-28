@@ -33,11 +33,11 @@ class TargetProfile:
 
 
 TARGET_PROFILES: dict[str, TargetProfile] = {
-    "emission": TargetProfile("emission", "发射星云", "emission", 0.85, 0.24, 16, "elliptical", 0.34, 16.0, 10.0),
-    "dark_dust": TargetProfile("dark_dust", "暗尘埃分子云", "dark_dust", 0.95, 0.28, 18, "s_glide", 0.32, 18.0, 12.0),
-    "reflection": TargetProfile("reflection", "反射星云", "reflection", 0.80, 0.22, 16, "breathe", 0.28, 18.0, 10.0),
-    "galaxy": TargetProfile("galaxy", "星系", "galaxy", 0.95, 0.20, 16, "elliptical", 0.26, 18.0, 12.0),
-    "remnant": TargetProfile("remnant", "孤立遗迹/壳层", "remnant", 0.82, 0.22, 16, "push_in", 0.32, 16.0, 10.0),
+    "emission": TargetProfile("emission", "发射星云", "emission", 0.85, 0.24, 16, "stellar_journey", 0.34, 16.0, 10.0),
+    "dark_dust": TargetProfile("dark_dust", "暗尘埃分子云", "dark_dust", 0.95, 0.28, 18, "nebula_canyon", 0.32, 18.0, 12.0),
+    "reflection": TargetProfile("reflection", "反射星云", "reflection", 0.80, 0.22, 16, "deep_drift", 0.28, 18.0, 10.0),
+    "galaxy": TargetProfile("galaxy", "星系", "galaxy", 0.95, 0.20, 16, "galaxy_flyby", 0.26, 18.0, 12.0),
+    "remnant": TargetProfile("remnant", "孤立遗迹/壳层", "remnant", 0.82, 0.22, 16, "orbit_reveal", 0.32, 16.0, 10.0),
 }
 
 _CATALOG_HINTS = re.compile(
@@ -246,8 +246,8 @@ class NebulaPreset:
 
 
 BUILTIN_PRESETS: dict[str, NebulaPreset] = {
-    "emission_wide": NebulaPreset("大视场发射星云", 0.85, 0.24, 16, "elliptical", 0.34, 16.0, 10.0),
-    "dark_dust": NebulaPreset("暗尘埃分子云", 0.95, 0.28, 18, "s_glide", 0.32, 18.0, 12.0),
-    "crisp_detail": NebulaPreset("高锐度细节展示", 0.72, 0.18, 16, "breathe", 0.28, 16.0, 10.0),
-    "dual_cinema": NebulaPreset("双焦点电影巡航", 0.88, 0.24, 16, "dual_focus", 0.34, 18.0, 14.0),
+    "emission_wide": NebulaPreset("大视场发射星云", 0.85, 0.24, 16, "stellar_journey", 0.34, 16.0, 10.0),
+    "dark_dust": NebulaPreset("暗尘埃分子云", 0.95, 0.28, 18, "nebula_canyon", 0.32, 18.0, 12.0),
+    "crisp_detail": NebulaPreset("高锐度细节展示", 0.72, 0.18, 16, "deep_drift", 0.28, 16.0, 10.0),
+    "dual_cinema": NebulaPreset("双焦点电影巡航", 0.88, 0.24, 16, "galactic_pan", 0.34, 18.0, 14.0),
 }

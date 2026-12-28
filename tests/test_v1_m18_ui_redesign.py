@@ -39,7 +39,7 @@ def test_drawer_navigation_and_pinned_build(window, width, height):
         window.step_buttons.button(step).click()
         if step == 1:
             window.aspect_preset.setCurrentIndex(window.aspect_preset.findData("custom"))
-            window.camera_mode.setCurrentIndex(window.camera_mode.findData("multi_focus"))
+            window.camera_mode.setCurrentIndex(window.camera_mode.findData("galactic_pan"))
         QApplication.processEvents()
         # QScrollArea queues a second layout after its vertical scrollbar changes.
         QApplication.processEvents()
@@ -96,7 +96,7 @@ def test_toolbar_actions_and_real_workbench_captures(window, tmp_path, monkeypat
     assert window.preview.crop_rect() is None
     window.safe_frame.click()
     window.aspect_preset.setCurrentIndex(window.aspect_preset.findData("original"))
-    window.camera_mode.setCurrentIndex(window.camera_mode.findData("multi_focus"))
+    window.camera_mode.setCurrentIndex(window.camera_mode.findData("galactic_pan"))
     for x, y in ((-.71, -.39), (.10, .28), (.76, -.06)):
         window._pick_focus(x, y)
     window._set_arc_bows((.18, -.14))

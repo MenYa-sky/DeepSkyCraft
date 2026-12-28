@@ -388,8 +388,8 @@ def test_workbench_cloud_drift_prepares_exploration_off_thread(monkeypatch, came
         assert w.web_export_button.isEnabled()
         w._select_camera_mode(camera)
         w.engine.setCurrentIndex(w.engine.findData("volume_r5"))
-        assert w.camera_mode.currentData() == "elliptical"
-        assert not w.camera_mode.model().item(w.camera_mode.findData(camera)).isEnabled()
+        assert w.camera_mode.currentData() == "stellar_journey"
+        assert w.camera_mode.findData(camera) == -1
     finally:
         w.sample_path = None
         w.close()

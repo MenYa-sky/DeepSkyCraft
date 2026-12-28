@@ -104,7 +104,9 @@ def test_workbench_rail_optional_layers_and_cavity(window, photo):
 
 @pytest.mark.parametrize(("legacy", "mapped"), [
     ("dual_focus", "multi_focus"), ("s_glide", "s_glide"), ("turntable", "turntable"),
-    ("cinematic", "elliptical"), ("interstellar", "interstellar"),
+    ("cinematic", "cinematic"), ("interstellar", "interstellar"),
+    *((mode, mode) for mode in ("starship_voyage", "elliptical", "cloud_drift", "cloud_volume",
+                                "cloud_reveal", "cloud_immersion", "push_in", "breathe", "multi_focus")),
 ])
 def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path, legacy, mapped):
     workbench, app = window
@@ -124,11 +126,12 @@ def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path,
     assert workbench._job is None
     assert workbench._scene_config() == cfg
     assert [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())] == [
-        "starship_voyage", "elliptical", "cloud_drift", "cloud_volume", "cloud_reveal", "cloud_immersion",
-        "push_in", "breathe", "multi_focus", "stellar_journey", "galactic_pan", "deep_drift",
-        "orbit_reveal", "galaxy_flyby", "nebula_canyon", "starfield_return",
-    ] + ([legacy] if mapped == legacy else [])
-    assert workbench.camera_mode.currentData() == mapped
+        "stellar_journey", "galactic_pan", "deep_drift", "orbit_reveal",
+        "galaxy_flyby", "nebula_canyon", "starfield_return",
+    ]
+    assert workbench.camera_mode.currentIndex() == -1
+    assert "旧工程" in workbench.camera_mode.placeholderText()
+    assert workbench._camera_config().camera_mode == mapped
     saved = save_project(tmp_path / "loaded.dscraft", workbench._project_state())
     assert load_project(saved).camera_config.camera_mode == mapped
     if legacy == "dual_focus":
@@ -142,7 +145,7 @@ def test_workbench_maps_legacy_target_profile(window, monkeypatch):
     original_modes = [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())]
     monkeypatch.setitem(TARGET_PROFILES, "remnant", replace(TARGET_PROFILES["remnant"], camera_mode="turntable"))
     workbench.target_type.setCurrentIndex(workbench.target_type.findData("remnant"))
-    assert workbench.camera_mode.currentData() == "elliptical"
+    assert workbench.camera_mode.currentData() == "stellar_journey"
     assert [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())] == original_modes
 
 

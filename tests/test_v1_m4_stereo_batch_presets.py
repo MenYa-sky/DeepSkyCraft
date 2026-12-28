@@ -51,10 +51,10 @@ def test_builtin_presets_and_grade() -> None:
               p.orbit_deg, p.duration_sec)
         for key, p in BUILTIN_PRESETS.items()
     } == {
-        "emission_wide": ("大视场发射星云", 0.85, 0.24, 16, "elliptical", 0.34, 16.0, 10.0),
-        "dark_dust": ("暗尘埃分子云", 0.95, 0.28, 18, "s_glide", 0.32, 18.0, 12.0),
-        "crisp_detail": ("高锐度细节展示", 0.72, 0.18, 16, "breathe", 0.28, 16.0, 10.0),
-        "dual_cinema": ("双焦点电影巡航", 0.88, 0.24, 16, "dual_focus", 0.34, 18.0, 14.0),
+        "emission_wide": ("大视场发射星云", 0.85, 0.24, 16, "stellar_journey", 0.34, 16.0, 10.0),
+        "dark_dust": ("暗尘埃分子云", 0.95, 0.28, 18, "nebula_canyon", 0.32, 18.0, 12.0),
+        "crisp_detail": ("高锐度细节展示", 0.72, 0.18, 16, "deep_drift", 0.28, 16.0, 10.0),
+        "dual_cinema": ("双焦点电影巡航", 0.88, 0.24, 16, "galactic_pan", 0.34, 18.0, 14.0),
     }
     yy, xx = np.indices((128, 192))
     pattern = ((xx + yy) % 2).astype(np.uint8)
@@ -203,7 +203,7 @@ def test_offscreen_workbench_presets_grade_stereo_and_batch(tmp_path: Path, phot
         window.use_gaia.setChecked(False)
         window.preset_combo.setCurrentIndex(window.preset_combo.findData("dark_dust"))
         window.apply_preset_button.click()
-        assert window.depth_samples.currentData() == 18 and window.camera_mode.currentData() == "elliptical"
+        assert window.depth_samples.currentData() == 18 and window.camera_mode.currentData() == "nebula_canyon"
         window.build_button.click()
         wait_for_job()
         window._pick_focus(-0.2, 0.1)

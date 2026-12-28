@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
+from typing import Callable
 
+from .pipeline import CameraExportConfig
 from .presets import PostProcessConfig
 from .project_io import ProjectState, _validate_settings, atomic_write_json
 
@@ -63,7 +65,8 @@ class UserPresets:
         with self._update() as data:
             data[kind][name.strip()] = entry
 
-    def apply(self, kind: str, name: str, state: ProjectState) -> ProjectState:
+    def apply(self, kind: str, name: str, state: ProjectState, *,
+              adapt_camera: Callable[[CameraExportConfig], CameraExportConfig] | None = None) -> ProjectState:
         entry = self._read()[kind][name]
         scene = state.scene_config
         if kind == "reconstruction":
@@ -74,7 +77,9 @@ class UserPresets:
         camera = {k: saved[k] for k in _CAMERA_FIELDS}
         camera["speed_curve"] = tuple(camera["speed_curve"])
         camera["post_process"] = PostProcessConfig(**camera["post_process"])
-        result = ProjectState(scene, replace(state.camera_config, **camera))
+        shot = replace(state.camera_config, **camera)
+        # Check engine compatibility against the shot that will actually be used.
+        result = ProjectState(scene, adapt_camera(shot) if adapt_camera else shot)
         _validate_settings(result)
         return result
 

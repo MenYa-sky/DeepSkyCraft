@@ -110,9 +110,12 @@ def test_named_reconstruction_preserves_cavity_and_loads_old_presets(window, tmp
     window.orbit.setValue(25)
     window._apply_named("reconstruction")
     assert window._scene_config().cavity_mode
-    assert window._camera_config() == camera
+    adapted = replace(camera, camera_mode="stellar_journey", orbit_deg=30.)
+    assert window._camera_config() == adapted
+    assert "星际远征" in window.statusBar().currentMessage()
     path = window._presets.path
     data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["reconstruction"]["test"]["camera"]["camera_mode"] == "starship_voyage"
     del data["reconstruction"]["test"]["scene"]["cavity_mode"]
     path.write_text(json.dumps(data), encoding="utf-8")
     for current in (False, True):
@@ -120,7 +123,21 @@ def test_named_reconstruction_preserves_cavity_and_loads_old_presets(window, tmp
         window.orbit.setValue(25)
         window._apply_named("reconstruction")
         assert window._scene_config().cavity_mode == current
-        assert window._camera_config() == camera
+        assert window._camera_config() == adapted
+
+
+def test_old_cloud_template_on_volume_engine_uses_current_path(window, tmp_path):
+    camera = CameraExportConfig("cloud_immersion", dolly_fraction=.88, orbit_deg=38.)
+    open_project(window, tmp_path, camera)
+    window._presets.save("camera", "旧云层", window._project_state())
+    saved = window._presets.path.read_bytes()
+    window._reload_presets()
+    window.engine.setCurrentIndex(window.engine.findData("volume_r5"))
+    window._apply_named("camera")
+    assert window.engine.currentData() == "volume_r5"
+    assert window._camera_config() == replace(camera, camera_mode="nebula_canyon",
+                                               dolly_fraction=.60, orbit_deg=30.)
+    assert window._presets.path.read_bytes() == saved
 
 
 def test_clean_cache_before_restoring_autosaved_camera(window, tmp_path):

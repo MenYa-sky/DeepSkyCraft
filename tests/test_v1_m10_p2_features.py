@@ -325,7 +325,7 @@ def test_workbench_compose_and_manage_canvas_points(workbench, channels, monkeyp
     wait_job(w)
     assert w.sample_path.is_file() and w.build_button.isEnabled()
     w.control_tabs.setCurrentIndex(1)
-    w.camera_mode.setCurrentIndex(w.camera_mode.findData("multi_focus"))
+    w.camera_mode.setCurrentIndex(w.camera_mode.findData("galactic_pan"))
     assert w.point_panel.isVisible()
     rect = w.preview.image_rect()
     for fraction in (0.32, 0.49, 0.65):

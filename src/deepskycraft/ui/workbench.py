@@ -821,9 +821,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.statusBar().addPermanentWidget(self.quality_label)
         self._refresh_recovery()
         self._reload_presets()
-        self._sync_actions()
-        self._update_focus_status()
-        self._update_timeline_label()
+        self._camera_mode_changed()
         self.statusBar().showMessage("请选择素材")
         for widget in (*self._grade_sliders, self.dolly, self.orbit, self.duration,
                        self.custom_width, self.custom_height):
@@ -912,7 +910,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._build_settings_changed()
         elif step == 1:
             current = self._camera_config()
-            self._restore_camera_settings(replace(CameraExportConfig(), output_width=current.output_width,
+            self._restore_camera_settings(replace(CameraExportConfig("stellar_journey"), output_width=current.output_width,
                                                   out_dir=current.out_dir, fps=current.fps, encoder=current.encoder,
                                                   also_export_1080p=current.also_export_1080p,
                                                   post_process=current.post_process))
@@ -1058,7 +1056,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
     def _warm_material(self):
         # Start as soon as a selected cloud scene is ready. Planning and
         # foreground rendering share the same cancellable material cache.
-        mode = self.camera_mode.currentData()
+        mode = self._active_mode
         if (self.screens.currentWidget() is not self.editor or not self._scene_ready()
                 or mode not in REVEAL_CAMERAS or self._explore_camera is not None
                 or self._job or self._warm_job or self._closing):
@@ -1073,12 +1071,12 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
     def _warm_finished(self):
         self._warm_job = None
-        if not self._closing and self._warm_key != (id(self.scene), self.camera_mode.currentData()):
+        if not self._closing and self._warm_key != (id(self.scene), self._active_mode):
             self._warm_timer.start()
 
     def _refresh_route(self):
         if self._warm_job is not None:
-            changed = self._warm_key != (id(self.scene), self.camera_mode.currentData())
+            changed = self._warm_key != (id(self.scene), self._active_mode)
             unused = not self._scene_ready() or self.screens.currentWidget() is not self.editor
             if changed or unused:
                 self._warm_job.cancel.set()
@@ -1106,7 +1104,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         """Coalesce edits and keep even the first occlusion solve off the UI thread."""
         if not self._needs_route() or self._route_job is not None:
             return
-        if self.camera_mode.currentData() in REVEAL_CAMERAS:
+        if self._active_mode in REVEAL_CAMERAS:
             self._warm_material()
         scene = self._route_source = self.scene
         camera = self._route_settings = self._camera_config()
@@ -1129,7 +1127,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         if self._route_current():
             self._route_result = result
             self._timing_route.emit(result[0])
-            if self.camera_mode.currentData() in REVEAL_CAMERAS:
+            if self._active_mode in REVEAL_CAMERAS:
                 self._warm_timer.start()
             self.route_plot.set_path(result[0])
             if (self.view_selector.currentData() == "camera_route" and self._playing is None
@@ -1229,7 +1227,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         if name is None:
             return
         try:
-            state = self._presets.apply(kind, name, ProjectState(self._scene_settings(), self._camera_config()))
+            state = self._presets.apply(kind, name, ProjectState(self._scene_settings(), self._camera_config()),
+                                        adapt_camera=workflow.preset_camera)
             if kind == "reconstruction":
                 self._restore_scene_settings(state.scene_config)
                 _select_data(self.preset_combo, "user:" + name, name)
@@ -1237,7 +1236,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._camera_preview = None
             self._refresh_canvas()
             self._update_focus_status()
-            self.statusBar().showMessage(f"已套用 · {name}")
+            self.statusBar().showMessage(f"已套用 · {name} · 运镜 {workflow.camera_label(self._active_mode)}")
         except (ValueError, KeyError, TypeError, OSError) as exc:
             self._job_error(str(exc))
 
@@ -1424,7 +1423,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         path = self._project_path
         self._recent.pop(path, None)
         duration = self._camera_config().duration_sec
-        mode = self.camera_mode.currentText()
+        mode = workflow.camera_label(self._active_mode)
         size = self.output_width.currentText().partition(" ")[0]
         self._recent[path] = (photo_thumb(self._source_preview, 160, 108), mode, f"{mode}  ·  {duration:g} 秒  ·  {size}")
         if len(self._recent) > 3:
@@ -1839,7 +1838,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         step = self.control_tabs.currentIndex()
         self.transport.setVisible(step != 0 and self._explore_camera is None)
         self.timeline_middle.setVisible(step != 2 and not self.track.enabled_track
-                                        and self.camera_mode.currentData() in (*DESKTOP_CAMERAS, *NEW_CAMERAS))
+                                        and self._active_mode in (*DESKTOP_CAMERAS, *NEW_CAMERAS))
 
     def _scene_ready(self):
         return self.scene is not None and self._built_cfg == self._scene_config()
@@ -1909,7 +1908,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 hint = "已导出，可打开输出目录查看成片。" if kind == 0 else "网页 3D 包已导出。"
             if step < 3:
                 self.next_step.setText("下一步 · " + _STEPS[step + 1][0])
-            elif kind == 1 and (self.scene.engine != "hd_cloud" or self.camera_mode.currentData() in DESKTOP_CAMERAS or self.track.enabled_track):
+            elif kind == 1 and (self.scene.engine != "hd_cloud" or self._active_mode in DESKTOP_CAMERAS or self.track.enabled_track):
                 hint = "网页导出需要高清云层和支持网页的镜头。"
         else:
             hint = ("先选择一张深空照片。" if self.sample_path is None else
@@ -2095,24 +2094,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.camera_group = QGroupBox()
         self.camera_group.setObjectName("plain")
         camera = QFormLayout(self.camera_group)
-        self.camera_mode = _combo([
-            ("星际飞船穿越", "starship_voyage"),
-            ("椭圆横掠", "elliptical"),
-            ("云间漫游", "cloud_drift"),
-            ("云体穿行", "cloud_volume"),
-            ("穿云追光", "cloud_reveal"),
-            ("沉浸穿云", "cloud_immersion"),
-            ("深邃直推", "push_in"),
-            ("轻柔呼吸视差", "breathe"),
-            ("多点巡航", "multi_focus"),
-            ("星际远征", "stellar_journey"),
-            ("银河巡礼", "galactic_pan"),
-            ("深空静漂", "deep_drift"),
-            ("环绕揭幕", "orbit_reveal"),
-            ("星系掠飞", "galaxy_flyby"),
-            ("星云峡谷", "nebula_canyon"),
-            ("回望星海", "starfield_return"),
-        ], selected=1)
+        self._legacy_mode: str | None = None
+        self.camera_mode = _combo([(label, mode) for mode, label in workflow.CAMERA_LABELS.items()])
         self.camera_mode.setObjectName("motion")
         self.camera_mode.setAccessibleName("镜头类型")
         self.camera_mode.setMaxVisibleItems(self.camera_mode.count())
@@ -2140,7 +2123,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
             ("无缝循环", "loop"),
         ])
         self.motion_profile.setAccessibleName("运镜节奏")
-        self.motion_profile.setToolTip("旧镜头选模板默认可复现原有节奏。新镜头会按恒星在画面中的移动速度调节节奏。")
+        self.motion_profile.setToolTip("模板默认会根据镜头类型和恒星在画面中的移动速度调节节奏。")
         self.motion_profile.currentIndexChanged.connect(lambda: self._stop_live_preview())
         self.reset_focus_button = QPushButton("自动选择")
         self.reset_focus_button.clicked.connect(self._reset_focus)
@@ -2458,7 +2441,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.specs["分辨率"].setText(f"{width} × {height}" if self.sample_path else "—")
         self.specs["画幅"].setText(self.aspect_preset.currentText())
         self.specs["时长"].setText(f"{camera.duration_sec:g} 秒 · {frames} 帧")
-        self.specs["运镜"].setText(f"自由运镜 · {len(camera.view_keys)} 个机位" if camera.authored else self.camera_mode.currentText())
+        self.specs["运镜"].setText(f"自由运镜 · {len(camera.view_keys)} 个机位" if camera.authored else workflow.camera_label(self._active_mode))
         self.render_estimate.setText("")
         depth_map = getattr(getattr(self.scene, "volume", None), "main_depth", None)
         if depth_map is not None and self.scene.engine == "hd_cloud":
@@ -2480,7 +2463,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                                    "保留原图画幅。导出前可预演动态效果。" if camera.aspect_preset == "original" else
                                    "所选画幅会裁切原图。请打开安全框检查边缘。")
         self.web_message.setText(
-            "当前镜头或引擎只支持视频。网页 3D 可使用高清云层和椭圆横掠等兼容镜头。"
+            "当前镜头或引擎只支持视频。网页 3D 可使用高清云层和星际远征等兼容镜头。"
             if camera.authored or camera.camera_mode in DESKTOP_CAMERAS or self.engine.currentData() != "hd_cloud"
             else "将场景和查看器打包到输出目录。" if name else "请先在素材页构建高清云层场景。"
         )
@@ -2551,20 +2534,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
     def _engine_changed(self) -> None:
         hd = self.engine.currentData() == "hd_cloud"
-        drift = self.camera_mode.model().item(self.camera_mode.findData("cloud_drift"))
-        drift.setEnabled(hd)
-        drift.setToolTip("沿明暗交界定焦侧移，呈现分层气体与尘埃遮挡" if hd else "云间漫游需要高清云层")
-        volume = self.camera_mode.model().item(self.camera_mode.findData("cloud_volume"))
-        volume.setEnabled(hd)
-        volume.setToolTip("沿同一轨迹穿行三维云气，遮挡后的结构由照片推测" if hd else "云体穿行需要高清云层")
-        reveal = self.camera_mode.model().item(self.camera_mode.findData("cloud_reveal"))
-        reveal.setEnabled(hd)
-        reveal.setToolTip("寻找暗尘后方的亮云，随视角计算吸收和散射" if hd else "穿云追光需要高清云层")
-        immersion = self.camera_mode.model().item(self.camera_mode.findData("cloud_immersion"))
-        immersion.setEnabled(hd)
-        immersion.setToolTip("沿追光路线深入云层，按天体类型重建近景云丝与尘埃" if hd else "沉浸穿云需要高清云层")
-        if not hd and self.camera_mode.currentData() in CLOUD_CAMERAS:
-            self._select_camera_mode("elliptical")
+        if not hd and self._active_mode in CLOUD_CAMERAS:
+            self._select_camera_mode("stellar_journey")
         for widget in (self.depth_range_row, self.cloud_thickness_row, self.cavity_mode, self.depth_samples):
             self.build_form.setRowVisible(widget, hd)
         for widget in (self.volume_mode, self.grid_quality):
@@ -2574,11 +2545,11 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
     def _camera_config(self) -> CameraExportConfig:
         return CameraExportConfig(
-            camera_mode=self.camera_mode.currentData(), dolly_fraction=self._dollies[self._dolly_mode],
+            camera_mode=self._active_mode, dolly_fraction=self._dollies[self._dolly_mode],
             motion_profile=self.motion_profile.currentData(), encoder=self.encoder.currentData(),
-            speed_curve=self._speed_curve if self.camera_mode.currentData() in PACED_CAMERAS else (),
+            speed_curve=self._speed_curve if self._active_mode in PACED_CAMERAS else (),
             orbit_deg=self._angles[self._angle_mode], focus_xy=self._manual_focus,
-            focus_b_xy=self._pan_end if self.camera_mode.currentData() == "galactic_pan" else None,
+            focus_b_xy=self._pan_end if self._active_mode == "galactic_pan" else None,
             duration_sec=self._durations[self.duration.value()],
             fps=self._fps, output_width=self.output_width.currentData(), out_dir=self._output_dir,
             aspect_preset=self._aspect_value(), focus_points=self._focus_points,
@@ -2646,7 +2617,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
     def _apply_profile_controls(self, preset: NebulaPreset | TargetProfile, engine: str) -> None:
         self._apply_depth_controls(preset, engine)
-        self._set_camera_motion(preset.camera_mode, preset.dolly_fraction, preset.orbit_deg)
+        mode = preset.camera_mode if preset.camera_mode in NEW_CAMERAS else "stellar_journey"
+        self._set_camera_motion(mode, preset.dolly_fraction, preset.orbit_deg)
         self.motion_profile.setCurrentIndex(0)
         self._speed_curve = ()
         self._set_duration(preset.duration_sec)
@@ -2856,7 +2828,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         actual = track_duration(self.track.keys) if self.track.enabled_track else duration
         self.duration_value.setText(f"{actual:g}s")
         if hasattr(self, "timing_button"):
-            supports_curve = self.camera_mode.currentData() in PACED_CAMERAS
+            supports_curve = self._active_mode in PACED_CAMERAS
             label = "自定义时长与速度曲线" if supports_curve else "自定义时长"
             self.timing_button.setText(label + ("  ·  已编辑" if supports_curve and self._speed_curve else ""))
         options = self.duration_options
@@ -2944,7 +2916,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.save_project_button.setEnabled(idle and self.sample_path is not None)
         self.reset_focus_button.setEnabled(idle and self.sample_path is not None)
         self.export_button.setEnabled(idle and ready)
-        desktop_only = self.track.enabled_track or self.camera_mode.currentData() in DESKTOP_CAMERAS
+        desktop_only = self.track.enabled_track or self._active_mode in DESKTOP_CAMERAS
         self.web_export_button.setEnabled(idle and hd_ready and not desktop_only)
         self.web_export_button.setToolTip("此镜头仅用于桌面预览和视频，请切换运镜后导出网页" if desktop_only else "")
         self._update_specs()
@@ -2968,24 +2940,37 @@ class DeepSkyCraftWorkbench(StudioWindow):
         elif self.scene is not None:
             self.statusBar().showMessage("场景已就绪")
 
+    @property
+    def _active_mode(self) -> str:
+        return self.camera_mode.currentData() or self._legacy_mode or "stellar_journey"
+
     def _select_camera_mode(self, mode: str) -> None:
         if mode == "dual_focus":
             mode = "multi_focus"
         if mode in CLOUD_CAMERAS and self.engine.currentData() != "hd_cloud":
-            raise ValueError("云间漫游、云体穿行、穿云追光和沉浸穿云需要高清云层，请切换引擎后再选择此镜头")
+            raise ValueError("此旧工程的云层镜头需要高清云层引擎")
         index = self.camera_mode.findData(mode)
-        self.camera_mode.setCurrentIndex(index if index >= 0 else self.camera_mode.findData("elliptical"))
+        # Index -1 displays the saved shot as a placeholder. It cannot be selected
+        # from the menu or reached via keyboard/wheel in a new project.
+        if index < 0:
+            self._legacy_mode = mode
+            self.camera_mode.setPlaceholderText(workflow.camera_label(mode))
+            if self.camera_mode.currentIndex() == -1:
+                self._camera_mode_changed()
+                self._refresh_route()
+                return
+        self.camera_mode.setCurrentIndex(index)
 
     @property
     def _angle_mode(self) -> str:
-        mode = self.camera_mode.currentData()
+        mode = self._active_mode
         if mode in REVEAL_CAMERAS:
             return "cloud_reveal"
         return mode if mode == "starship_voyage" else "arc"
 
     @property
     def _dolly_mode(self) -> str:
-        return "cloud_reveal" if self.camera_mode.currentData() in REVEAL_CAMERAS else "standard"
+        return "cloud_reveal" if self._active_mode in REVEAL_CAMERAS else "standard"
 
     def _set_camera_motion(self, mode: str, dolly: float, angle: float | None) -> None:
         self._select_camera_mode(mode)
@@ -3026,8 +3011,14 @@ class DeepSkyCraftWorkbench(StudioWindow):
             label.setToolTip(f"{value:g} · 输入数值，按回车确认")
 
     def _camera_mode_changed(self) -> None:
+        if self._legacy_mode is not None and self.camera_mode.currentIndex() >= 0:
+            self._legacy_mode = None
+            self.camera_mode.setPlaceholderText("")
+            # A legacy orbit can exceed the range offered by current templates.
+            self._angles["arc"] = min(self._angles["arc"], 30.)
+            self._dollies["standard"] = min(self._dollies["standard"], .60)
         self._stop_live_preview()
-        mode = self.camera_mode.currentData()
+        mode = self._active_mode
         self._sync_motion_sliders()
         multi = mode in ("multi_focus", "galactic_pan")
         self._sync_track()
@@ -3201,12 +3192,6 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self.prefer_starnet.setChecked(scene.prefer_starnet)
 
     def _restore_camera_settings(self, camera: CameraExportConfig) -> None:
-        # Preserve an older project's exact path without adding legacy
-        # templates to the normal menu for newly imported photographs.
-        legacy = {"s_glide": "S 形滑行", "turntable": "环绕主体", "interstellar": "星际穿行"}
-        if camera.camera_mode in legacy and self.camera_mode.findData(camera.camera_mode) < 0:
-            self.camera_mode.addItem(theme.icon("path", theme.GOLD), legacy[camera.camera_mode] + " · 旧工程",
-                                     camera.camera_mode)
         self._set_camera_motion(camera.camera_mode, camera.dolly_fraction, camera.orbit_deg)
         _select_data(self.motion_profile, camera.motion_profile)
         self._speed_curve = camera.speed_curve
@@ -3382,12 +3367,8 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._refresh_recovery()
         self.quality_label.hide()
         self._project_path = None
-        for old_mode in ("s_glide", "turntable", "interstellar"):
-            index = self.camera_mode.findData(old_mode)
-            if index >= 0:
-                if self.camera_mode.currentIndex() == index:
-                    self._select_camera_mode("elliptical")
-                self.camera_mode.removeItem(index)
+        if self._legacy_mode is not None:
+            self._select_camera_mode("stellar_journey")
         self._completed.clear()
         self.track.set_keys((), self._fps)
         self._sync_track()
@@ -3530,14 +3511,14 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._refresh_route()
         focus = self._manual_focus
         if focus is None and self.scene is not None:
-            focus = self.scene.default_camera_focus(self.camera_mode.currentData())
+            focus = self.scene.default_camera_focus(self._active_mode)
         self.preview.set_focus(focus)
         coords = "—" if focus is None else f"({focus[0]:.3f}, {focus[1]:.3f})"
         if self.preview.multi_focus:
             points = self._focus_points
             self.preview.explicit_stops = len(points)
             if self.scene is not None:
-                pan = self.camera_mode.currentData() == "galactic_pan" and not points
+                pan = self._active_mode == "galactic_pan" and not points
                 second = self._pan_end if pan and self._pan_end is not None else self.scene.auto_focus_b_xy
                 points = resolve_focus_points(points, focus if pan else self.scene.auto_focus_xy,
                                               second, self.scene.aspect)
@@ -3631,7 +3612,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._update_crop_overlay()
         self._still_session.release()
         self.scene, self._built_cfg = scene, cfg
-        if self.camera_mode.currentData() in REVEAL_CAMERAS:
+        if self._active_mode in REVEAL_CAMERAS:
             self._warm_timer.start()
         self._load_hardware()
         self._live_cache = None
@@ -3735,7 +3716,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
             if sources is not None:
                 frame = apply_post_process(frame, grade, focus_uv=sources.focus_uv[0])
             elif grade.dof_strength:
-                mode = self.camera_mode.currentData()
+                mode = self._active_mode
                 focus = self._manual_focus or (scene.default_camera_focus(mode) if scene is not None else (0.0, 0.0))
                 if pose is not None and self.preview.multi_focus:
                     focus = pose.target[:2]
@@ -3747,7 +3728,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         if scene is not None and view == "camera_route":
             if self._route_current() and self._route_result is not None:
                 frame = render_camera_route(scene, self._camera_config(), frame, pose, prepared=self._route_result)
-            elif self.camera_mode.currentData() in REVEAL_CAMERAS or self.control_tabs.currentIndex() == 1:
+            elif self._active_mode in REVEAL_CAMERAS or self.control_tabs.currentIndex() == 1:
                 self._refresh_route()
             else:
                 frame = render_camera_route(scene, self._camera_config(), frame, pose)
@@ -3757,7 +3738,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
 
     def _sync_track(self):
         active = self.track.enabled_track
-        self.motion_profile.setEnabled(not active and self.camera_mode.currentData() in PACED_CAMERAS)
+        self.motion_profile.setEnabled(not active and self._active_mode in PACED_CAMERAS)
         self.track_help.setVisible(not self.track.keys)
         self.duration_options.setVisible(not active)
         if hasattr(self, "timing_button"):
@@ -3765,7 +3746,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
         self._sync_transport()
         for control in (self.orbit, self.orbit_value, self.dolly, self.dolly_value):
             control.setEnabled(not active and (control in (self.orbit, self.orbit_value)
-                                                or self.camera_mode.currentData() != "starship_voyage"))
+                                                or self._active_mode != "starship_voyage"))
         self._update_timeline_duration(self.duration.value())
 
     def _track_changed(self):
@@ -3838,7 +3819,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
             self._stop_explore()
             self._job_error("请先构建场景")
             return
-        mode = self.camera_mode.currentData()
+        mode = self._active_mode
         self._still_session.release()
         if mode in CLOUD_CAMERAS or mode == "starship_voyage":
             # Preparing the material can involve waiting for a retiring preview
@@ -3869,7 +3850,7 @@ class DeepSkyCraftWorkbench(StudioWindow):
                 if not camera._safe(camera.to_pose()):
                     camera.safe_bounds = False
             self.explore_record.setText("更新机位  K" if self._replace_key is not None else "记录机位  K")
-            self._explore_stars = _camera_stars(scene, self.camera_mode.currentData())
+            self._explore_stars = _camera_stars(scene, self._active_mode)
             post = self._post_process()
             size = self._explore_size(_DEFAULT_PREVIEW_EDGE)
             stars = self._explore_stars
